@@ -14,7 +14,12 @@ from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
 from P4PCore.common.util.BytesCoverter import itob
 from P4PCore.plugin.append.dht.protocol.Protocol import DHTConstants, DHTPacketType
-from P4PCore.plugin.append.dht.util.DHTConverter import nodeIdFromPublicKey, hashKey, xorDistance, nodeIdFromPublicKey
+from P4PCore.plugin.append.dht.util.DHTConverter import (
+    bucketIndex,
+    hashKey,
+    nodeIdFromPublicKey,
+    xorDistance,
+)
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import (
     bytesToNodeIdentify,
     nodeIdentifyToBytes,
@@ -78,8 +83,9 @@ class DHT(NetHandler, HasLoop):
         self._routingTable: dict[int, list[NodeIdentify]] = {}
         self._storage: dict[bytes, tuple[bytes, float]] = {}
         self._pending: dict[bytes, Future] = {}
-        self._beginTasks: list[Task] = []
+        self._bootstrapTask: Task | None = None
         self._endEvent = Event()
+        self._logger = runner.getLogger(__name__)
 
         if not runner.userNet.registerHandler(_PLUGIN_UUID.bytes, self):
             raise Exception("Failed to register the DHT handler")
@@ -97,6 +103,43 @@ class DHT(NetHandler, HasLoop):
             for bucket, nodes in self._routingTable.items()
         }
 
+    def addNode(self, node:NodeIdentify) -> bool:
+        """
+        Add a verified node to the routing table.
+
+        :param node: The verified node identity to add.
+        :return: True if the node was added or moved to the tail of its bucket.
+        """
+        if not (node.ip and node.port):
+            return False
+        if node.hashableEd25519PublicKey.publicKeyBytes == self._runner.ed25519Signer.publicKey.publicKeyBytes:
+            return False
+
+        previous = {
+            storedNode.addr: storedNode
+            for bucket in self._routingTable.values()
+            for storedNode in bucket
+        }
+        self._touchNode(node)
+        bucket = self._routingTable.get(self._bucketIndex(node), [])
+        return node in bucket or node.addr in previous
+
+    def removeNode(self, node:NodeIdentify) -> bool:
+        """
+        Remove a node from the routing table.
+
+        :param node: The node identity to remove.
+        :return: True if the node was removed.
+        """
+        removed = False
+        for bucketIndex, bucket in list(self._routingTable.items()):
+            if node in bucket:
+                bucket.remove(node)
+                removed = True
+            if not bucket:
+                self._routingTable.pop(bucketIndex, None)
+        return removed
+
     def _bucketIndex(self, node:NodeIdentify) -> int:
         """
         Return the routing-table bucket index for a node.
@@ -105,11 +148,7 @@ class DHT(NetHandler, HasLoop):
         :return: The bucket index (0-255) or 0 if the node is the same as this node.
         """
         nodeID = nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes)
-        distance = bytes(a ^ b for a, b in zip(self._nodeID, nodeID))
-        distanceValue = int.from_bytes(distance, "big")
-        if distanceValue == 0:
-            return 0
-        return 255 - (distanceValue.bit_length() - 1)
+        return bucketIndex(nodeID, self._nodeID)
 
     def _touchNode(self, node:NodeIdentify) -> None:
         if not (node.ip and node.port):
@@ -348,8 +387,9 @@ class DHT(NetHandler, HasLoop):
             )
             return sender, value, nodes
         except TimeoutError:
-            self._pending.pop(rpcID, None)
             return None, None, []
+        finally:
+            self._pending.pop(rpcID, None)
 
     async def pingNode(self, addr:tuple[str, int]) -> bool:
         """
@@ -379,9 +419,9 @@ class DHT(NetHandler, HasLoop):
             *(self.pingNode(seed.addr) for seed in seeds)
         )
         _ = seedNodes
-        return await self.findNode(self._nodeID)
+        return await self.findNodes(self._nodeID)
 
-    async def findNode(self, target:bytes) -> list[NodeIdentify]:
+    async def findNodes(self, target:bytes) -> list[NodeIdentify]:
         """
         Iteratively find nodes closest to a target through parallel DHT RPCs.
 
@@ -549,7 +589,7 @@ class DHT(NetHandler, HasLoop):
             raise ValueError("ttlSeconds > 0")
 
         self._storage[key] = (value, time.monotonic()+ttl)
-        closest = await self.findNode(key)
+        closest = await self.findNodes(key)
         if not closest:
             closest = [
                 NodeIdentify(
@@ -569,17 +609,38 @@ class DHT(NetHandler, HasLoop):
 
     async def begin(self) -> None:
         """
-        Start the DHT instance and connect to configured bootstrap nodes.
+        Start the DHT instance and bootstrap in the background.
         """
         self._endEvent.clear()
-        if self._bootstrapNodes:
-            await self.bootstrap()
+        if (
+            self._bootstrapNodes
+            and (self._bootstrapTask is None or self._bootstrapTask.done())
+        ):
+            self._bootstrapTask = asyncio.create_task(self.bootstrap())
+            self._bootstrapTask.add_done_callback(self._onBootstrapDone)
+
+    def _onBootstrapDone(self, task: Task) -> None:
+        """
+        Log bootstrap errors that occur in the background task.
+
+        :param task: The completed bootstrap task.
+        """
+        if task.cancelled():
+            return
+        if error := task.exception():
+            self._logger.warning(
+                "DHT bootstrap failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def end(self) -> None:
         """
         Stop the DHT instance and cancel pending RPC futures.
         """
         self._endEvent.set()
+        if self._bootstrapTask and not self._bootstrapTask.done():
+            self._bootstrapTask.cancel()
+            await asyncio.gather(self._bootstrapTask, return_exceptions=True)
         for future in self._pending.values():
             if not future.done():
                 future.cancel()

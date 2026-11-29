@@ -31,6 +31,7 @@ class NodeGossiper:
     def __init__(
         self,
         runner:P4PRunner,
+        dht:DHT | None=None,
         gossipTTLSeconds:int=5,
         syncNodeCountPerOneTime:int=5,
         syncIntervalSeconds:float=5,
@@ -50,6 +51,8 @@ class NodeGossiper:
 
         :param runner: The P4PRunner instance to use for networking and
             event management.
+        :param dht: An optional DHT instance to use for node discovery and
+            storage. If is None, you can only use classical node gossiping without DHT features.
         :param gossipTTLSeconds: The time-to-live for each node gossip
             message in seconds (> 0).
         :param syncNodeCountPerOneTime: The maximum number of nodes to
@@ -121,16 +124,9 @@ class NodeGossiper:
         self._nodeFailures:dict[tuple[str, int], int] = {}
 
         self._pingReusePreviousResult:bool = pingReusePreviousResult
-        self._dht:DHT = DHT(runner, bootstrapNodes=bootstrapNodes)
+        self._dht:DHT | None = dht
 
         self._runner.eventsManager.registerListener(self)
-
-    @property
-    def dht(self) -> DHT:
-        """
-        Return the Kademlia-style DHT associated with this node gossiper.
-        """
-        return self._dht
     
     def addNode(self, nodeIdentify:NodeIdentify, pingAndAddCallback:Callable[[], Any] | None = None) -> bool:
         """
@@ -143,20 +139,25 @@ class NodeGossiper:
         :param pingAndAddCallback A callback function to be executed after the node is successfully added and pinged. If None, no callback is executed.
         :return: Details on whether the node was successfully added.
         """
-        callFunc = self._gossiper.addGossip
-        callFuncArgs = (nodeIdentifyToBytes(nodeIdentify), nodeIdentify.addr)
+        def f():
+            if not self._gossiper.addGossip(nodeIdentifyToBytes(nodeIdentify), nodeIdentify.addr):
+                return False
+            if self._dht is not None:
+                if not self._dht.addNode(nodeIdentify):
+                    self._gossiper.deleteGossip(nodeIdentifyToBytes(nodeIdentify))
+                    return False
+            return True
+            
         if pingAndAddCallback:
             self._runner.pingPongNet.pingWithCallback(
                 nodeIdentify.addr,
                 self._pingReusePreviousResult,
-                lambda _: callFunc(*callFuncArgs) and pingAndAddCallback(),
+                lambda _: f() and pingAndAddCallback(),
                 None
             )
             return True
         else:
-            if callFunc(*callFuncArgs):
-                return True
-        return False
+            return f()
     
     def deleteNode(self, nodeIdentify:NodeIdentify) -> None:
         """
@@ -167,6 +168,8 @@ class NodeGossiper:
         self._gossiper.deleteGossip(
             nodeIdentifyToBytes(nodeIdentify)
         )
+        if self._dht is not None:
+            self._dht.removeNode(nodeIdentify)
 
     @property
     def nodeIdentifies(self) -> set[NodeIdentify]:
@@ -205,7 +208,8 @@ class NodeGossiper:
             )
 
         recvedNodeB = nodeIdentifyToBytes(recvedNode)
-        if recvedNodeB in self._gossiper.gossips:
+        if recvedNodeB in self._gossiper.gossips and self._dht is not None:
+            self._dht.addNode(recvedNode)
             return
         self._addNodesQueue.add(recvedNode)
         self._dataReadyEvent.set()
@@ -235,6 +239,8 @@ class NodeGossiper:
 
     def _pingCallbackForAddNode(self, nodeIdentify:NodeIdentify) -> None:
         if self.addNode(nodeIdentify):
+            if self._dht is not None:
+                self._dht.addNode(nodeIdentify)
             self._runner.eventsManager.triggerEventSync(
                 NodeAddedToGossiperEvent(nodeIdentify)
             )
@@ -339,7 +345,6 @@ class NodeGossiper:
         self._checkAndAddNodeLoopTask = asyncio.create_task(self._checkAndAddNodeLoop())
         self._discoveryLoopTask = asyncio.create_task(self._discoveryLoop())
         await self._gossiper.begin()
-        await self._dht.begin()
     
     async def end(self) -> None:
         """
@@ -355,4 +360,3 @@ class NodeGossiper:
         if self._discoveryLoopTask:
             tasks.append(self._discoveryLoopTask)
         await asyncio.gather(*tasks)
-        await self._dht.end()

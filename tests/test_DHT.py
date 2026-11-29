@@ -58,9 +58,30 @@ class TestDHT:
         await runner.begin()
         dht = DHT(runner)
 
-        nodes = await dht.findNode(b"missing-target")
+        nodes = await dht.findNodes(b"missing-target")
 
         assert isinstance(nodes, list)
 
         await dht.end()
         await runner.end()
+
+    @pytest.mark.asyncio
+    async def testBeginDoesNotWaitForBootstrap(self, monkeypatch):
+        runner = P4PRunner()
+        dht = DHT(runner, bootstrapNodes={("127.0.0.1", 1)})
+        bootstrapStarted = asyncio.Event()
+        releaseBootstrap = asyncio.Event()
+
+        async def slowBootstrap():
+            bootstrapStarted.set()
+            await releaseBootstrap.wait()
+            return []
+
+        monkeypatch.setattr(dht, "bootstrap", slowBootstrap)
+
+        await asyncio.wait_for(dht.begin(), timeout=0.1)
+        await asyncio.wait_for(bootstrapStarted.wait(), timeout=0.1)
+        assert dht._bootstrapTask is not None
+        assert not dht._bootstrapTask.done()
+
+        await dht.end()

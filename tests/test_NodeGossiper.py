@@ -21,6 +21,19 @@ def _makeNode(port: int = 12345, ip: str = "127.0.0.1") -> NodeIdentify:
 
 class TestNodeGossiper:
     @pytest.mark.asyncio
+    async def testAddAndDeleteNodeUpdatesDHTRoutingTable(self):
+        runner = P4PRunner()
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht)
+        node = _makeNode()
+
+        assert nodeGossiper.addNode(node)
+        assert any(node in bucket for bucket in dht.routingTable.values())
+
+        nodeGossiper.deleteNode(node)
+        assert all(node not in bucket for bucket in dht.routingTable.values())
+
+    @pytest.mark.asyncio
     async def testCreateStartsEmptyWhenStorageIsEmpty(self):
         runner = P4PRunner()
         nodeGossiper = NodeGossiper(runner)
@@ -92,7 +105,8 @@ class TestNodeGossiper:
         runner = P4PRunner()
 
         runner2 = P4PRunner()
-        nodeGossiper2 = NodeGossiper(runner2)
+        dht2 = DHT(runner2)
+        nodeGossiper2 = NodeGossiper(runner2, dht=dht2)
         await runner.begin()
         await runner2.begin()
         await nodeGossiper2.begin()
@@ -105,6 +119,7 @@ class TestNodeGossiper:
         await asyncio.sleep(0.1)
 
         assert node in nodeGossiper2.nodeIdentifies
+        assert any(node in bucket for bucket in dht2.routingTable.values())
 
     @pytest.mark.asyncio
     async def testOnNodeGossipRecvedIgnoresInvalidData(self):
@@ -123,19 +138,21 @@ class TestNodeGossiper:
     @pytest.mark.asyncio
     async def testOnNodeGossipRecvedDoesNotRequeueStoredNode(self):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner)
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht)
         node = _makeNode()
 
         assert nodeGossiper.addNode(node)
         event = NodeGossipRecvedEvent(nodeIdentifyToBytes(node), node.addr)
         await nodeGossiper.onNodeGossipRecved(event)
-
         assert nodeGossiper._addNodesQueue == set()
+        assert any(node in bucket for bucket in dht.routingTable.values())
 
     @pytest.mark.asyncio
     async def testProbeNodesRunsCandidatesConcurrently(self, monkeypatch):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner, discoveryConcurrency=2)
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht, discoveryConcurrency=2)
         nodes = [_makeNode(port=10001), _makeNode(port=10002)]
         active = 0
         peak = 0
@@ -153,13 +170,19 @@ class TestNodeGossiper:
 
         assert peak == 2
         assert all(node in nodeGossiper.nodeIdentifies for node in nodes)
+        assert all(
+            any(node in bucket for bucket in dht.routingTable.values())
+            for node in nodes
+        )
 
     @pytest.mark.asyncio
     async def testProbeNodesRemovesNodeAfterFailureThreshold(self, monkeypatch):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner, nodeFailureThreshold=2)
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht, nodeFailureThreshold=2)
         node = _makeNode()
         assert nodeGossiper.addNode(node)
+        assert any(node in bucket for bucket in dht.routingTable.values())
 
         async def ping(addr, timeoutSeconds=None):
             return None
@@ -167,9 +190,34 @@ class TestNodeGossiper:
         monkeypatch.setattr(runner.pingPongNet, "ping", ping)
         await nodeGossiper._probeNodes([node])
         assert node in nodeGossiper.nodeIdentifies
+        assert any(node in bucket for bucket in dht.routingTable.values())
 
         await nodeGossiper._probeNodes([node])
         assert node not in nodeGossiper.nodeIdentifies
+        assert all(node not in bucket for bucket in dht.routingTable.values())
+
+    @pytest.mark.asyncio
+    async def testProbeDiscoveryAddrRemovesNodeAfterFailureThreshold(self, monkeypatch):
+        runner = P4PRunner()
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(
+            runner,
+            dht=dht,
+            nodeFailureThreshold=2,
+        )
+        node = _makeNode()
+        assert nodeGossiper.addNode(node)
+
+        async def ping(addr, timeoutSeconds=None):
+            return None
+
+        monkeypatch.setattr(runner.pingPongNet, "ping", ping)
+        await nodeGossiper._probeDiscoveryAddr(node.addr)
+        assert any(node in bucket for bucket in dht.routingTable.values())
+
+        await nodeGossiper._probeDiscoveryAddr(node.addr)
+        assert node not in nodeGossiper.nodeIdentifies
+        assert all(node not in bucket for bucket in dht.routingTable.values())
 
     def testOnWillGossipOnlySendsNodesMatchingRecipientAddressFamily(self):
         runner = P4PRunner()
@@ -227,7 +275,8 @@ class TestNodeGossiper:
     @pytest.mark.asyncio
     async def testAddNodeWithPingCallbackAddsNodeAfterSuccessfulPing(self):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner)
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht)
 
         runner2 = P4PRunner()
         
@@ -250,12 +299,14 @@ class TestNodeGossiper:
         await asyncio.sleep(0.1)
 
         assert node in nodeGossiper.nodeIdentifies
+        assert any(node in bucket for bucket in dht.routingTable.values())
         assert pingCallbackCalled
 
     @pytest.mark.asyncio
     async def testAddNodeWithPingCallbackDoesNotAddNodeAfterFailedPing(self):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner)
+        dht = DHT(runner)
+        nodeGossiper = NodeGossiper(runner, dht=dht)
         await runner.begin()
 
         node = _makeNode(ip="127.0.0.1", port=0)  # Assuming this port is not open
@@ -269,4 +320,5 @@ class TestNodeGossiper:
         await asyncio.sleep(0.1)
 
         assert node not in nodeGossiper.nodeIdentifies
+        assert all(node not in bucket for bucket in dht.routingTable.values())
         assert not pingCallbackCalled
