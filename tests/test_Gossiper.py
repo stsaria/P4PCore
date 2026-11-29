@@ -16,6 +16,35 @@ GOSSIP_LENGTH = 10
 MAX_GOSSIP_COUNT_PER_MESSAGE = 10
 
 class TestGossiper:
+    @pytest.mark.asyncio
+    async def testSyncHandlesGossipWithUnknownOrigin(self, monkeypatch):
+        runner = P4PRunner()
+        recipient = ("127.0.0.1", 12345)
+        sentPackets = []
+        gossipContent = os.urandom(GOSSIP_LENGTH)
+
+        async def getAddrs():
+            return {recipient}
+
+        gossiper = Gossiper(
+            runner,
+            PLUGIN_UUID,
+            GOSSIP_LENGTH,
+            MAX_GOSSIP_COUNT_PER_MESSAGE,
+            getAddrs,
+            GossipRecvedEvent,
+        )
+        assert gossiper.addGossip(gossipContent)
+        monkeypatch.setattr(
+            runner.net,
+            "sendTo",
+            lambda packet, addr: sentPackets.append((packet, addr)),
+        )
+
+        await gossiper.sync()
+
+        assert sentPackets
+
     def testGossipDispatchesWillGossipEventAndSendsUpdatedContent(self, monkeypatch):
         runner = P4PRunner()
         gossiper = Gossiper(

@@ -120,6 +120,57 @@ class TestNodeGossiper:
 
         await runner.end()
 
+    @pytest.mark.asyncio
+    async def testOnNodeGossipRecvedDoesNotRequeueStoredNode(self):
+        runner = P4PRunner()
+        nodeGossiper = NodeGossiper(runner)
+        node = _makeNode()
+
+        assert nodeGossiper.addNode(node)
+        event = NodeGossipRecvedEvent(nodeIdentifyToBytes(node), node.addr)
+        await nodeGossiper.onNodeGossipRecved(event)
+
+        assert nodeGossiper._addNodesQueue == set()
+
+    @pytest.mark.asyncio
+    async def testProbeNodesRunsCandidatesConcurrently(self, monkeypatch):
+        runner = P4PRunner()
+        nodeGossiper = NodeGossiper(runner, discoveryConcurrency=2)
+        nodes = [_makeNode(port=10001), _makeNode(port=10002)]
+        active = 0
+        peak = 0
+
+        async def ping(addr, timeoutSeconds=None):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return 0.01
+
+        monkeypatch.setattr(runner.pingPongNet, "ping", ping)
+        await nodeGossiper._probeNodes(nodes)
+
+        assert peak == 2
+        assert all(node in nodeGossiper.nodeIdentifies for node in nodes)
+
+    @pytest.mark.asyncio
+    async def testProbeNodesRemovesNodeAfterFailureThreshold(self, monkeypatch):
+        runner = P4PRunner()
+        nodeGossiper = NodeGossiper(runner, nodeFailureThreshold=2)
+        node = _makeNode()
+        assert nodeGossiper.addNode(node)
+
+        async def ping(addr, timeoutSeconds=None):
+            return None
+
+        monkeypatch.setattr(runner.pingPongNet, "ping", ping)
+        await nodeGossiper._probeNodes([node])
+        assert node in nodeGossiper.nodeIdentifies
+
+        await nodeGossiper._probeNodes([node])
+        assert node not in nodeGossiper.nodeIdentifies
+
     def testOnWillGossipOnlySendsNodesMatchingRecipientAddressFamily(self):
         runner = P4PRunner()
         nodeGossiper = NodeGossiper(runner)

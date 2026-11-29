@@ -166,9 +166,14 @@ class Gossiper(NetHandler, HasLoop):
             return
 
         for addr in random.sample(addrs, min(self._syncNodeCountPerOneTime, len(addrs))):
+            eligibleGossips = [
+                gossip
+                for gossip in gossips
+                if gossip[1] is None or gossip[1][1] != addr
+            ]
             selectedGossips = random.sample(
-                gossips,
-                min(self._maximumGossipCountPerMessage, len(gossips))
+                eligibleGossips,
+                min(self._maximumGossipCountPerMessage, len(eligibleGossips))
             )
             payload = self._requiredGossip + b"".join(
                 gossip[0]

@@ -1,0 +1,586 @@
+from __future__ import annotations
+
+import asyncio
+from asyncio import Event, Future, Task, TimeoutError
+import os
+import time
+import uuid
+from uuid import UUID
+
+from P4PCore.P4PRunner import P4PRunner
+from P4PCore.common.abstract.HasLoop import HasLoop
+from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.core.abstract.NetHandler import NetHandler
+from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
+from P4PCore.common.util.BytesCoverter import itob
+from P4PCore.plugin.append.dht.protocol.Protocol import DHTConstants, DHTPacketType
+from P4PCore.plugin.append.dht.util.DHTConverter import nodeIdFromPublicKey, hashKey, xorDistance, nodeIdFromPublicKey
+from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import (
+    bytesToNodeIdentify,
+    nodeIdentifyToBytes,
+)
+
+_PLUGIN_UUID_HEX = "8b5f91b70b2145cb8cfdb85df6ec3bd2"
+_PROTOCOL_VERSION = "1"
+_PLUGIN_UUID = uuid.uuid5(UUID(hex=_PLUGIN_UUID_HEX), _PROTOCOL_VERSION)
+
+
+class DHT(NetHandler, HasLoop):
+    """
+    Provide a Kademlia-style distributed hash table.
+
+    Node IDs are SHA-256 hashes of Ed25519 public keys, and node distance
+    is calculated from the XOR of two 32-byte node IDs.
+    """
+
+    def __init__(
+        self,
+        runner:P4PRunner,
+        bootstrapNodes:set[tuple[str, int]] | None = None,
+        bucketSize:int = DHTConstants.BUCKET_SIZE,
+        alpha:int = DHTConstants.ALPHA,
+        rpcTimeoutSeconds:float = 2.0,
+        valueTTLSeconds:float = 3600.0,
+        maxValueBytes:int = 4096,
+    ) -> None:
+        """
+        Create a DHT instance.
+
+        :param runner: The P4PRunner instance used for networking and cryptographic identity.
+        :param bootstrapNodes: Initial peer addresses used to join the DHT.
+        :param bucketSize: Maximum number of nodes retained in a routing-table bucket (> 0).
+        :param alpha: Maximum number of parallel RPC lookups (> 0).
+        :param rpcTimeoutSeconds: Maximum time to wait for an RPC response (> 0).
+        :param valueTTLSeconds: Maximum lifetime of a locally stored value (> 0).
+        :param maxValueBytes: Maximum size of a stored value in bytes (> 0).
+        :raises ValueError: If one of the numeric parameters is invalid.
+        """
+        if bucketSize <= 0:
+            raise ValueError("bucketSize > 0")
+        if alpha <= 0:
+            raise ValueError("alpha > 0")
+        if rpcTimeoutSeconds <= 0:
+            raise ValueError("rpcTimeoutSeconds > 0")
+        if valueTTLSeconds <= 0:
+            raise ValueError("valueTTLSeconds > 0")
+        if maxValueBytes <= 0:
+            raise ValueError("maxValueBytes > 0")
+
+        self._runner = runner
+        self._bucketSize = bucketSize
+        self._alpha = alpha
+        self._rpcTimeoutSeconds = rpcTimeoutSeconds
+        self._valueTTLSeconds = valueTTLSeconds
+        self._maxValueBytes = maxValueBytes
+        self._bootstrapNodes = set(bootstrapNodes or ())
+
+        self._nodeID = nodeIdFromPublicKey(runner.ed25519Signer.publicKey.publicKeyBytes)
+        self._routingTable: dict[int, list[NodeIdentify]] = {}
+        self._storage: dict[bytes, tuple[bytes, float]] = {}
+        self._pending: dict[bytes, Future] = {}
+        self._beginTasks: list[Task] = []
+        self._endEvent = Event()
+
+        if not runner.userNet.registerHandler(_PLUGIN_UUID.bytes, self):
+            raise Exception("Failed to register the DHT handler")
+
+    @property
+    def nodeId(self) -> bytes:
+        """Return this node's 32-byte DHT ID."""
+        return self._nodeID
+
+    @property
+    def routingTable(self) -> dict[int, list[NodeIdentify]]:
+        """Return a copy of the routing table grouped by Kademlia bucket index."""
+        return {
+            bucket: list(nodes)
+            for bucket, nodes in self._routingTable.items()
+        }
+
+    def _bucketIndex(self, node:NodeIdentify) -> int:
+        """
+        Return the routing-table bucket index for a node.
+        
+        :param node: A identification of the node to find the bucket for.
+        :return: The bucket index (0-255) or 0 if the node is the same as this node.
+        """
+        nodeID = nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes)
+        distance = bytes(a ^ b for a, b in zip(self._nodeID, nodeID))
+        distanceValue = int.from_bytes(distance, "big")
+        if distanceValue == 0:
+            return 0
+        return 255 - (distanceValue.bit_length() - 1)
+
+    def _touchNode(self, node:NodeIdentify) -> None:
+        if not (node.ip and node.port):
+            return
+        if node.hashableEd25519PublicKey.publicKeyBytes == self._runner.ed25519Signer.publicKey.publicKeyBytes:
+            return
+
+        bucketIndex = self._bucketIndex(node)
+        bucket = self._routingTable.setdefault(bucketIndex, [])
+        if node in bucket:
+            bucket.remove(node)
+            bucket.append(node)
+        elif len(bucket) < self._bucketSize:
+            bucket.append(node)
+        else:
+            oldest = bucket[0]
+            self._routingTable[bucketIndex].insert(0, oldest)
+            self._routingTable[bucketIndex].pop()
+
+    def _localNode(self) -> NodeIdentify:
+        localPort = 0
+        if transport := self._runner.net._protocolV4.transport:
+            localPort = transport.get_extra_info("sockname")[1]
+        return NodeIdentify(
+            ip="",
+            port=localPort,
+            hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+        )
+
+    def _send(self, payload:bytes, addr:tuple[str, int]) -> bool:
+        return self._runner.net.sendTo(
+            itob(PacketFlag.USER, PacketElementSize.PACKET_FLAG)
+            +_PLUGIN_UUID.bytes
+            +payload,
+            addr,
+        )
+
+    def _makeRPC(self, packetType:DHTPacketType, rpcID:bytes, target:bytes = b"", extra:bytes = b"") -> bytes:
+        sender = nodeIdentifyToBytes(self._localNode())
+        return (
+            itob(packetType, 1)
+            +rpcID
+            +sender
+            +target
+            +extra
+        )
+
+    def _senderNode(self, nodeBytes:bytes, addr:tuple[str, int]) -> NodeIdentify | None:
+        node = bytesToNodeIdentify(nodeBytes)
+        if node is None:
+            return None
+        if not (node.ip and node.port):
+            node = NodeIdentify(
+                ip=addr[0],
+                port=addr[1],
+                hashableEd25519PublicKey=node.hashableEd25519PublicKey,
+            )
+        return node
+
+    async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
+        if len(data) < 1+DHTConstants.RPC_ID_SIZE:
+            return
+
+        packetType = DHTPacketType(data[0])
+        rpcID = data[1:1+DHTConstants.RPC_ID_SIZE]
+        offset = 1+DHTConstants.RPC_ID_SIZE
+        nodeSize = len(nodeIdentifyToBytes(
+            NodeIdentify(
+                ip="",
+                port=0,
+                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+            )
+        ))
+
+        if len(data) < offset+nodeSize:
+            return
+        sender = self._senderNode(data[offset:offset+nodeSize], addr)
+        if sender is None:
+            return
+        offset += nodeSize
+        self._touchNode(sender)
+
+        if packetType == DHTPacketType.PING:
+            self._send(self._makeRPC(DHTPacketType.PONG, rpcID), addr)
+        elif packetType == DHTPacketType.PONG:
+            if future := self._pending.pop(rpcID, None):
+                if not future.done():
+                    future.set_result((sender, None, []))
+        elif packetType == DHTPacketType.FIND_NODE:
+            if len(data) != offset+DHTConstants.NODE_ID_SIZE:
+                return
+            target = data[offset:offset+DHTConstants.NODE_ID_SIZE]
+            nodes = self.findClosestNodes(target)
+            nodesData = b"".join(nodeIdentifyToBytes(node) for node in nodes)
+            extra = itob(len(nodes), 2)+nodesData
+            self._send(
+                self._makeRPC(DHTPacketType.FIND_NODE_RESPONSE, rpcID, extra=extra),
+                addr,
+            )
+        elif packetType == DHTPacketType.FIND_NODE_RESPONSE:
+            await self._resolveLookupResponse(rpcID, sender, data[offset:], returnValue=False)
+        elif packetType == DHTPacketType.FIND_VALUE:
+            if len(data) != offset+DHTConstants.NODE_ID_SIZE:
+                return
+            key = data[offset:offset+DHTConstants.NODE_ID_SIZE]
+            valueRecord = self._storage.get(key)
+            if valueRecord is not None:
+                value, expiresAt = valueRecord
+                if expiresAt > time.monotonic():
+                    extra = b"\x01"+itob(len(value), 4)+value
+                else:
+                    self._storage.pop(key, None)
+                    extra = b"\x00"+itob(0, 4)
+            else:
+                extra = b"\x00"+itob(0, 4)
+            nodes = self.findClosestNodes(key)
+            extra += itob(len(nodes), 2)+b"".join(nodeIdentifyToBytes(node) for node in nodes)
+            self._send(
+                self._makeRPC(DHTPacketType.FIND_VALUE_RESPONSE, rpcID, extra=extra),
+                addr,
+            )
+        elif packetType == DHTPacketType.FIND_VALUE_RESPONSE:
+            await self._resolveLookupResponse(rpcID, sender, data[offset:], returnValue=True)
+        elif packetType == DHTPacketType.STORE:
+            if len(data) < offset+DHTConstants.NODE_ID_SIZE+8:
+                return
+            key = data[offset:offset+DHTConstants.NODE_ID_SIZE]
+            ttl = int.from_bytes(data[offset+32:offset+36], "big")
+            valueLength = int.from_bytes(data[offset+36:offset+40], "big")
+            value = data[offset+40:]
+            if ttl <= 0 or valueLength != len(value) or len(value) > self._maxValueBytes:
+                return
+            self._storage[key] = (
+                value,
+                time.monotonic()+min(ttl, self._valueTTLSeconds),
+            )
+            self._send(self._makeRPC(DHTPacketType.STORE_RESPONSE, rpcID), addr)
+        elif packetType == DHTPacketType.STORE_RESPONSE:
+            if future := self._pending.pop(rpcID, None):
+                if not future.done():
+                    future.set_result((sender, None, []))
+
+    async def _resolveLookupResponse(
+        self,
+        rpcID:bytes,
+        sender:NodeIdentify,
+        payload:bytes,
+        returnValue:bool,
+    ) -> None:
+        future = self._pending.pop(rpcID, None)
+        if future is None or future.done():
+            return
+
+        if returnValue:
+            if len(payload) < 5:
+                future.set_result((sender, None, []))
+                return
+            found = payload[0] == 1
+            valueLength = int.from_bytes(payload[1:5], "big")
+            if len(payload) < 5+valueLength+2:
+                future.set_result((sender, None, []))
+                return
+            value = payload[5:5+valueLength]
+            nodeCountOffset = 5+valueLength
+            nodeCount = int.from_bytes(payload[nodeCountOffset:nodeCountOffset+2], "big")
+            nodesData = payload[nodeCountOffset+2:]
+        else:
+            if len(payload) < 2:
+                future.set_result((sender, None, []))
+                return
+            found = False
+            value = None
+            nodeCount = int.from_bytes(payload[:2], "big")
+            nodesData = payload[2:]
+
+        nodes = self._decodeNodes(nodesData, nodeCount)
+        for node in nodes:
+            self._touchNode(node)
+        future.set_result((sender, value if found else None, nodes))
+
+    def _decodeNodes(self, data:bytes,count: int) -> list[NodeIdentify]:
+        nodeSize = len(nodeIdentifyToBytes(
+            NodeIdentify(
+                ip="",
+                port=0,
+                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+            )
+        ))
+        nodes: list[NodeIdentify] = []
+        for index in range(count):
+            start = index * nodeSize
+            if start+nodeSize > len(data):
+                break
+            node = bytesToNodeIdentify(data[start:start+nodeSize])
+            if node is not None and node.ip and node.port:
+                nodes.append(node)
+        return nodes
+
+    def findClosestNodes(self, target: bytes) -> list[NodeIdentify]:
+        """
+        Return the locally known nodes closest to a target node ID.
+
+        :param target: 32-byte target node ID.
+        :return: At most bucketSize node identities ordered by XOR distance.
+        """
+        allNodes: dict[tuple[str, int], NodeIdentify] = {}
+        for bucket in self._routingTable.values():
+            for node in bucket:
+                allNodes[node.addr] = node
+        return sorted(
+            allNodes.values(),
+            key=lambda node: xorDistance(
+                target,
+                nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+            ),
+        )[:self._bucketSize]
+
+    async def _rpcLookup(
+        self,
+        packetType:DHTPacketType,
+        addr:tuple[str, int],
+        rpcTarget:bytes,
+        extra:bytes = b"",
+    ) -> tuple[NodeIdentify | None, bytes | None, list[NodeIdentify]]:
+        rpcID = os.urandom(DHTConstants.RPC_ID_SIZE)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[rpcID] = future
+        payload = self._makeRPC(packetType, rpcID, rpcTarget, extra)
+        if not self._send(payload, addr):
+            self._pending.pop(rpcID, None)
+            return None, None, []
+        try:
+            sender, value, nodes = await asyncio.wait_for(
+                future,
+                timeout=self._rpcTimeoutSeconds,
+            )
+            return sender, value, nodes
+        except TimeoutError:
+            self._pending.pop(rpcID, None)
+            return None, None, []
+
+    async def pingNode(self, addr:tuple[str, int]) -> bool:
+        """
+        Check whether a peer responds to a DHT PING RPC.
+
+        :param addr: Peer network address.
+        :return: True if a PONG response was received; otherwise False.
+        """
+        sender, _, _ = await self._rpcLookup(DHTPacketType.PING, addr, b"")
+        return sender is not None
+
+    async def bootstrap(self) -> list[NodeIdentify]:
+        """
+        Ping bootstrap peers and perform an initial lookup for this node ID.
+
+        :return: The closest nodes discovered during bootstrap.
+        """
+        seeds = [
+            NodeIdentify(
+                ip=ip,
+                port=port,
+                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+            )
+            for ip, port in self._bootstrapNodes
+        ]
+        seedNodes = await asyncio.gather(
+            *(self.pingNode(seed.addr) for seed in seeds)
+        )
+        _ = seedNodes
+        return await self.findNode(self._nodeID)
+
+    async def findNode(self, target:bytes) -> list[NodeIdentify]:
+        """
+        Iteratively find nodes closest to a target through parallel DHT RPCs.
+
+        :param target: Arbitrary key or 32-byte target node ID.
+        :return: Closest known nodes ordered by XOR distance.
+        """
+        target = hashKey(target)
+        candidates = {
+            node.addr: node
+            for node in (
+                list(self.findClosestNodes(target))
+                +[
+                    NodeIdentify(
+                        ip=ip,
+                        port=port,
+                        hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                    )
+                    for ip, port in self._bootstrapNodes
+                ]
+            )
+        }
+        contacted: set[tuple[str, int]] = set()
+        queriedWithoutProgress = 0
+
+        while True:
+            available = [
+                node
+                for node in candidates.values()
+                if node.addr not in contacted
+            ]
+            available.sort(
+                key=lambda node: xorDistance(
+                    target,
+                    nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                )
+            )
+            batch = available[:self._alpha]
+            if not batch:
+                break
+
+            before = min(
+                (
+                    xorDistance(
+                        target,
+                        nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                    )
+                    for node in candidates.values()
+                ),
+                default=(1 << 256),
+            )
+            results = await asyncio.gather(*(
+                self._rpcLookup(DHTPacketType.FIND_NODE, node.addr, target)
+                for node in batch
+            ))
+            for node in batch:
+                contacted.add(node.addr)
+
+            for sender, _, nodes in results:
+                if sender is not None:
+                    candidates[sender.addr] = sender
+                    self._touchNode(sender)
+                for foundNode in nodes:
+                    candidates[foundNode.addr] = foundNode
+                    self._touchNode(foundNode)
+
+            after = min(
+                (
+                    xorDistance(
+                        target,
+                        nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                    )
+                    for node in candidates.values()
+                ),
+                default=(1 << 256),
+            )
+            if after >= before:
+                queriedWithoutProgress += 1
+            else:
+                queriedWithoutProgress = 0
+            if queriedWithoutProgress >= 2:
+                break
+            if len(contacted) >= self._bucketSize:
+                break
+
+        result = sorted(
+            candidates.values(),
+            key=lambda node: xorDistance(
+                target,
+                nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+            ),
+        )
+        return result[:self._bucketSize]
+
+    async def findValue(self, key:bytes) -> bytes | None:
+        """
+        Search the DHT for a value associated with a key.
+
+        :param key: Arbitrary key or 32-byte DHT key.
+        :return: The stored value if found; otherwise None.
+        """
+        key = hashKey(key)
+        candidates = {
+            node.addr: node
+            for node in self.findClosestNodes(key)
+        }
+        candidates.update({
+            (ip, port): NodeIdentify(
+                ip=ip,
+                port=port,
+                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+            )
+            for ip, port in self._bootstrapNodes
+        })
+        contacted: set[tuple[str, int]] = set()
+
+        while True:
+            batch = sorted(
+                (
+                    node for node in candidates.values()
+                    if node.addr not in contacted
+                ),
+                key=lambda node: xorDistance(
+                    key,
+                    nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                ),
+            )[:self._alpha]
+            if not batch:
+                break
+
+            results = await asyncio.gather(*(
+                self._rpcLookup(DHTPacketType.FIND_VALUE, node.addr, key)
+                for node in batch
+            ))
+            for node in batch:
+                contacted.add(node.addr)
+            for sender, value, nodes in results:
+                if value is not None:
+                    return value
+                if sender is not None:
+                    candidates[sender.addr] = sender
+                    self._touchNode(sender)
+                for foundNode in nodes:
+                    candidates[foundNode.addr] = foundNode
+                    self._touchNode(foundNode)
+            if len(contacted) >= self._bucketSize:
+                break
+
+        return None
+
+    async def store(self, key:bytes, value:bytes, ttlSeconds:float | None = None) -> bool:
+        """
+        Store a value locally and replicate it to the closest known nodes.
+
+        :param key: Arbitrary key or 32-byte DHT key.
+        :param value: Value to store.
+        :param ttlSeconds: Optional requested lifetime, capped by valueTTLSeconds.
+        :return: True if at least one peer accepts the STORE RPC.
+        :raises ValueError: If the value is too large or TTL is non-positive.
+        """
+        if len(value) > self._maxValueBytes:
+            raise ValueError("value <= maxValueBytes")
+        key = hashKey(key)
+        ttl = min(ttlSeconds or self._valueTTLSeconds, self._valueTTLSeconds)
+        if ttl <= 0:
+            raise ValueError("ttlSeconds > 0")
+
+        self._storage[key] = (value, time.monotonic()+ttl)
+        closest = await self.findNode(key)
+        if not closest:
+            closest = [
+                NodeIdentify(
+                    ip=ip,
+                    port=port,
+                    hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                )
+                for ip, port in self._bootstrapNodes
+            ]
+
+        extra = itob(int(ttl), 4)+itob(len(value), 4)+value
+        results = await asyncio.gather(*(
+            self._rpcLookup(DHTPacketType.STORE, node.addr, key, extra)
+            for node in closest[:self._bucketSize]
+        ))
+        return any(sender is not None for sender, _, _ in results)
+
+    async def begin(self) -> None:
+        """
+        Start the DHT instance and connect to configured bootstrap nodes.
+        """
+        self._endEvent.clear()
+        if self._bootstrapNodes:
+            await self.bootstrap()
+
+    async def end(self) -> None:
+        """
+        Stop the DHT instance and cancel pending RPC futures.
+        """
+        self._endEvent.set()
+        for future in self._pending.values():
+            if not future.done():
+                future.cancel()
+        self._pending.clear()
