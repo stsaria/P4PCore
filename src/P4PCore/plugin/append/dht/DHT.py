@@ -9,6 +9,7 @@ from uuid import UUID
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.common.abstract.HasLoop import HasLoop
+from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
@@ -28,6 +29,13 @@ from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import (
 _PLUGIN_UUID_HEX = "8b5f91b70b2145cb8cfdb85df6ec3bd2"
 _PROTOCOL_VERSION = "1"
 _PLUGIN_UUID = uuid.uuid5(UUID(hex=_PLUGIN_UUID_HEX), _PROTOCOL_VERSION)
+_DEFAULT_RPC_TIMEOUT_SECONDS = 2.0
+_DEFAULT_VALUE_TTL_SECONDS = 3600.0
+_DEFAULT_MAX_VALUE_BYTES = 4096
+_DEFAULT_NODE_LOOKUP_RETRY_INTERVAL_SECONDS = 1.0
+_MAX_LOOKUPS_WITHOUT_PROGRESS = 2
+_DISTANCE_SENTINEL = 1 << DHTConstants.NODE_ID_BITS
+_UNASSIGNED_LOCAL_PORT = 0
 
 
 class DHT(NetHandler, HasLoop):
@@ -44,9 +52,9 @@ class DHT(NetHandler, HasLoop):
         bootstrapNodes:set[tuple[str, int]] | None = None,
         bucketSize:int = DHTConstants.BUCKET_SIZE,
         alpha:int = DHTConstants.ALPHA,
-        rpcTimeoutSeconds:float = 2.0,
-        valueTTLSeconds:float = 3600.0,
-        maxValueBytes:int = 4096,
+        rpcTimeoutSeconds:float = _DEFAULT_RPC_TIMEOUT_SECONDS,
+        valueTTLSeconds:float = _DEFAULT_VALUE_TTL_SECONDS,
+        maxValueBytes:int = _DEFAULT_MAX_VALUE_BYTES,
     ) -> None:
         """
         Create a DHT instance.
@@ -79,7 +87,7 @@ class DHT(NetHandler, HasLoop):
         self._maxValueBytes = maxValueBytes
         self._bootstrapNodes = set(bootstrapNodes or ())
 
-        self._nodeID = nodeIdFromPublicKey(runner.ed25519Signer.publicKey.publicKeyBytes)
+        self._nodeID = nodeIdFromPublicKey(runner.ed25519Signer.publicKey)
         self._routingTable: dict[int, list[NodeIdentify]] = {}
         self._storage: dict[bytes, tuple[bytes, float]] = {}
         self._pending: dict[bytes, Future] = {}
@@ -147,7 +155,7 @@ class DHT(NetHandler, HasLoop):
         :param node: A identification of the node to find the bucket for.
         :return: The bucket index (0-255) or 0 if the node is the same as this node.
         """
-        nodeID = nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes)
+        nodeID = nodeIdFromPublicKey(node.hashableEd25519PublicKey)
         return bucketIndex(nodeID, self._nodeID)
 
     def _touchNode(self, node:NodeIdentify) -> None:
@@ -169,7 +177,7 @@ class DHT(NetHandler, HasLoop):
             self._routingTable[bucketIndex].pop()
 
     def _localNode(self) -> NodeIdentify:
-        localPort = 0
+        localPort = _UNASSIGNED_LOCAL_PORT
         if transport := self._runner.net._protocolV4.transport:
             localPort = transport.get_extra_info("sockname")[1]
         return NodeIdentify(
@@ -189,7 +197,7 @@ class DHT(NetHandler, HasLoop):
     def _makeRPC(self, packetType:DHTPacketType, rpcID:bytes, target:bytes = b"", extra:bytes = b"") -> bytes:
         sender = nodeIdentifyToBytes(self._localNode())
         return (
-            itob(packetType, 1)
+            itob(packetType, DHTConstants.PACKET_TYPE_SIZE)
             +rpcID
             +sender
             +target
@@ -209,16 +217,20 @@ class DHT(NetHandler, HasLoop):
         return node
 
     async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
-        if len(data) < 1+DHTConstants.RPC_ID_SIZE:
+        rpcHeaderSize = DHTConstants.PACKET_TYPE_SIZE+DHTConstants.RPC_ID_SIZE
+        if len(data) < rpcHeaderSize:
             return
 
-        packetType = DHTPacketType(data[0])
-        rpcID = data[1:1+DHTConstants.RPC_ID_SIZE]
-        offset = 1+DHTConstants.RPC_ID_SIZE
+        packetType = DHTPacketType(int.from_bytes(
+            data[:DHTConstants.PACKET_TYPE_SIZE],
+            "big",
+        ))
+        rpcID = data[DHTConstants.PACKET_TYPE_SIZE:rpcHeaderSize]
+        offset = rpcHeaderSize
         nodeSize = len(nodeIdentifyToBytes(
             NodeIdentify(
                 ip="",
-                port=0,
+                port=_UNASSIGNED_LOCAL_PORT,
                 hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
             )
         ))
@@ -243,7 +255,7 @@ class DHT(NetHandler, HasLoop):
             target = data[offset:offset+DHTConstants.NODE_ID_SIZE]
             nodes = self.findClosestNodes(target)
             nodesData = b"".join(nodeIdentifyToBytes(node) for node in nodes)
-            extra = itob(len(nodes), 2)+nodesData
+            extra = itob(len(nodes), DHTConstants.NODE_COUNT_SIZE)+nodesData
             self._send(
                 self._makeRPC(DHTPacketType.FIND_NODE_RESPONSE, rpcID, extra=extra),
                 addr,
@@ -258,14 +270,33 @@ class DHT(NetHandler, HasLoop):
             if valueRecord is not None:
                 value, expiresAt = valueRecord
                 if expiresAt > time.monotonic():
-                    extra = b"\x01"+itob(len(value), 4)+value
+                    extra = (
+                        itob(DHTConstants.VALUE_FOUND, DHTConstants.VALUE_FLAG_SIZE)
+                        +itob(len(value), DHTConstants.VALUE_LENGTH_SIZE)
+                        +value
+                    )
                 else:
                     self._storage.pop(key, None)
-                    extra = b"\x00"+itob(0, 4)
+                    extra = (
+                        itob(DHTConstants.VALUE_NOT_FOUND, DHTConstants.VALUE_FLAG_SIZE)
+                        +itob(
+                            DHTConstants.EMPTY_VALUE_LENGTH,
+                            DHTConstants.VALUE_LENGTH_SIZE,
+                        )
+                    )
             else:
-                extra = b"\x00"+itob(0, 4)
+                extra = (
+                    itob(DHTConstants.VALUE_NOT_FOUND, DHTConstants.VALUE_FLAG_SIZE)
+                    +itob(
+                        DHTConstants.EMPTY_VALUE_LENGTH,
+                        DHTConstants.VALUE_LENGTH_SIZE,
+                    )
+                )
             nodes = self.findClosestNodes(key)
-            extra += itob(len(nodes), 2)+b"".join(nodeIdentifyToBytes(node) for node in nodes)
+            extra += (
+                itob(len(nodes), DHTConstants.NODE_COUNT_SIZE)
+                +b"".join(nodeIdentifyToBytes(node) for node in nodes)
+            )
             self._send(
                 self._makeRPC(DHTPacketType.FIND_VALUE_RESPONSE, rpcID, extra=extra),
                 addr,
@@ -273,12 +304,19 @@ class DHT(NetHandler, HasLoop):
         elif packetType == DHTPacketType.FIND_VALUE_RESPONSE:
             await self._resolveLookupResponse(rpcID, sender, data[offset:], returnValue=True)
         elif packetType == DHTPacketType.STORE:
-            if len(data) < offset+DHTConstants.NODE_ID_SIZE+8:
+            if len(data) < (
+                offset
+                +DHTConstants.NODE_ID_SIZE
+                +DHTConstants.STORE_METADATA_SIZE
+            ):
                 return
-            key = data[offset:offset+DHTConstants.NODE_ID_SIZE]
-            ttl = int.from_bytes(data[offset+32:offset+36], "big")
-            valueLength = int.from_bytes(data[offset+36:offset+40], "big")
-            value = data[offset+40:]
+            keyEnd = offset+DHTConstants.NODE_ID_SIZE
+            ttlEnd = keyEnd+DHTConstants.TTL_SIZE
+            valueLengthEnd = ttlEnd+DHTConstants.VALUE_LENGTH_SIZE
+            key = data[offset:keyEnd]
+            ttl = int.from_bytes(data[keyEnd:ttlEnd], "big")
+            valueLength = int.from_bytes(data[ttlEnd:valueLengthEnd], "big")
+            value = data[valueLengthEnd:]
             if ttl <= 0 or valueLength != len(value) or len(value) > self._maxValueBytes:
                 return
             self._storage[key] = (
@@ -303,26 +341,39 @@ class DHT(NetHandler, HasLoop):
             return
 
         if returnValue:
-            if len(payload) < 5:
+            valueHeaderSize = DHTConstants.VALUE_RESPONSE_HEADER_SIZE
+            if len(payload) < valueHeaderSize:
                 future.set_result((sender, None, []))
                 return
-            found = payload[0] == 1
-            valueLength = int.from_bytes(payload[1:5], "big")
-            if len(payload) < 5+valueLength+2:
+            found = int.from_bytes(
+                payload[:DHTConstants.VALUE_FLAG_SIZE],
+                "big",
+            ) == DHTConstants.VALUE_FOUND
+            valueLength = int.from_bytes(
+                payload[
+                    DHTConstants.VALUE_FLAG_SIZE:valueHeaderSize
+                ],
+                "big",
+            )
+            if len(payload) < (
+                valueHeaderSize+valueLength+DHTConstants.NODE_COUNT_SIZE
+            ):
                 future.set_result((sender, None, []))
                 return
-            value = payload[5:5+valueLength]
-            nodeCountOffset = 5+valueLength
-            nodeCount = int.from_bytes(payload[nodeCountOffset:nodeCountOffset+2], "big")
-            nodesData = payload[nodeCountOffset+2:]
+            valueEnd = valueHeaderSize+valueLength
+            value = payload[valueHeaderSize:valueEnd]
+            nodeCountEnd = valueEnd+DHTConstants.NODE_COUNT_SIZE
+            nodeCount = int.from_bytes(payload[valueEnd:nodeCountEnd], "big")
+            nodesData = payload[nodeCountEnd:]
         else:
-            if len(payload) < 2:
+            if len(payload) < DHTConstants.NODE_COUNT_SIZE:
                 future.set_result((sender, None, []))
                 return
             found = False
             value = None
-            nodeCount = int.from_bytes(payload[:2], "big")
-            nodesData = payload[2:]
+            nodeCountEnd = DHTConstants.NODE_COUNT_SIZE
+            nodeCount = int.from_bytes(payload[:nodeCountEnd], "big")
+            nodesData = payload[nodeCountEnd:]
 
         nodes = self._decodeNodes(nodesData, nodeCount)
         for node in nodes:
@@ -333,7 +384,7 @@ class DHT(NetHandler, HasLoop):
         nodeSize = len(nodeIdentifyToBytes(
             NodeIdentify(
                 ip="",
-                port=0,
+                port=_UNASSIGNED_LOCAL_PORT,
                 hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
             )
         ))
@@ -362,7 +413,7 @@ class DHT(NetHandler, HasLoop):
             allNodes.values(),
             key=lambda node: xorDistance(
                 target,
-                nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                nodeIdFromPublicKey(node.hashableEd25519PublicKey),
             ),
         )[:self._bucketSize]
 
@@ -425,7 +476,7 @@ class DHT(NetHandler, HasLoop):
         """
         Iteratively find nodes closest to a target through parallel DHT RPCs.
 
-        :param target: Arbitrary key or 32-byte target node ID.
+        :param target: The ed25519 public key bytes for finding nearby nodes.
         :return: Closest known nodes ordered by XOR distance.
         """
         target = hashKey(target)
@@ -455,7 +506,7 @@ class DHT(NetHandler, HasLoop):
             available.sort(
                 key=lambda node: xorDistance(
                     target,
-                    nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                    nodeIdFromPublicKey(node.hashableEd25519PublicKey),
                 )
             )
             batch = available[:self._alpha]
@@ -466,11 +517,11 @@ class DHT(NetHandler, HasLoop):
                 (
                     xorDistance(
                         target,
-                        nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                        nodeIdFromPublicKey(node.hashableEd25519PublicKey),
                     )
                     for node in candidates.values()
                 ),
-                default=(1 << 256),
+                default=_DISTANCE_SENTINEL,
             )
             results = await asyncio.gather(*(
                 self._rpcLookup(DHTPacketType.FIND_NODE, node.addr, target)
@@ -491,17 +542,17 @@ class DHT(NetHandler, HasLoop):
                 (
                     xorDistance(
                         target,
-                        nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                        nodeIdFromPublicKey(node.hashableEd25519PublicKey),
                     )
                     for node in candidates.values()
                 ),
-                default=(1 << 256),
+                default=_DISTANCE_SENTINEL,
             )
             if after >= before:
                 queriedWithoutProgress += 1
             else:
                 queriedWithoutProgress = 0
-            if queriedWithoutProgress >= 2:
+            if queriedWithoutProgress >= _MAX_LOOKUPS_WITHOUT_PROGRESS:
                 break
             if len(contacted) >= self._bucketSize:
                 break
@@ -510,10 +561,45 @@ class DHT(NetHandler, HasLoop):
             candidates.values(),
             key=lambda node: xorDistance(
                 target,
-                nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                nodeIdFromPublicKey(node.hashableEd25519PublicKey),
             ),
         )
         return result[:self._bucketSize]
+
+    async def findNodeDirectly(
+        self,
+        targetPublicKey:HashableEd25519PublicKey,
+        retryIntervalSeconds:float = _DEFAULT_NODE_LOOKUP_RETRY_INTERVAL_SECONDS,
+    ) -> NodeIdentify:
+        """
+        Find a node by its public key, retrying until it is discovered.
+
+        :param targetPublicKey: The ed25519 public key for finding nearby nodes.
+        :param retryIntervalSeconds: Delay between unsuccessful lookups (> 0).
+        :return: The discovered node.
+        :raises ValueError: If retryIntervalSeconds is not positive.
+
+        This coroutine can be run as a background task and stopped by cancelling
+        that task. It continues retrying indefinitely until the target is found.
+        """
+        if retryIntervalSeconds <= 0:
+            raise ValueError("retryIntervalSeconds > 0")
+
+        targetId = nodeIdFromPublicKey(targetPublicKey)
+        while True:
+            candidates = await self.findNodes(targetId)
+            foundTarget = next(
+                (
+                    node for node in candidates
+                    if nodeIdFromPublicKey(
+                        node.hashableEd25519PublicKey
+                    ) == targetId
+                ),
+                None,
+            )
+            if foundTarget is not None:
+                return foundTarget
+            await asyncio.sleep(retryIntervalSeconds)
 
     async def findValue(self, key:bytes) -> bytes | None:
         """
@@ -545,7 +631,7 @@ class DHT(NetHandler, HasLoop):
                 ),
                 key=lambda node: xorDistance(
                     key,
-                    nodeIdFromPublicKey(node.hashableEd25519PublicKey.publicKeyBytes),
+                    nodeIdFromPublicKey(node.hashableEd25519PublicKey),
                 ),
             )[:self._alpha]
             if not batch:
@@ -600,7 +686,11 @@ class DHT(NetHandler, HasLoop):
                 for ip, port in self._bootstrapNodes
             ]
 
-        extra = itob(int(ttl), 4)+itob(len(value), 4)+value
+        extra = (
+            itob(int(ttl), DHTConstants.TTL_SIZE)
+            +itob(len(value), DHTConstants.VALUE_LENGTH_SIZE)
+            +value
+        )
         results = await asyncio.gather(*(
             self._rpcLookup(DHTPacketType.STORE, node.addr, key, extra)
             for node in closest[:self._bucketSize]

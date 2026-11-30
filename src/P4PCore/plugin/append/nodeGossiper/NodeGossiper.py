@@ -17,7 +17,6 @@ from P4PCore.plugin.append.nodeGossiper.event.NodeGossipRecvedEvent import NodeG
 from P4PCore.plugin.append.nodeGossiper.protocol.Protocol import *
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import *
 from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import NodeAddedToGossiperEvent
-from P4PCore.plugin.append.dht.DHT import DHT
 
 BASE_PLUGIN_UUID_HEX = "27416bf84dbd4a448cc12adf238aa5f6"
 PROTOCOL_VERSION = "1"
@@ -31,7 +30,6 @@ class NodeGossiper:
     def __init__(
         self,
         runner:P4PRunner,
-        dht:DHT | None=None,
         gossipTTLSeconds:int=5,
         syncNodeCountPerOneTime:int=5,
         syncIntervalSeconds:float=5,
@@ -51,8 +49,6 @@ class NodeGossiper:
 
         :param runner: The P4PRunner instance to use for networking and
             event management.
-        :param dht: An optional DHT instance to use for node discovery and
-            storage. If is None, you can only use classical node gossiping without DHT features.
         :param gossipTTLSeconds: The time-to-live for each node gossip
             message in seconds (> 0).
         :param syncNodeCountPerOneTime: The maximum number of nodes to
@@ -124,7 +120,6 @@ class NodeGossiper:
         self._nodeFailures:dict[tuple[str, int], int] = {}
 
         self._pingReusePreviousResult:bool = pingReusePreviousResult
-        self._dht:DHT | None = dht
 
         self._runner.eventsManager.registerListener(self)
     
@@ -140,13 +135,7 @@ class NodeGossiper:
         :return: Details on whether the node was successfully added.
         """
         def f():
-            if not self._gossiper.addGossip(nodeIdentifyToBytes(nodeIdentify), nodeIdentify.addr):
-                return False
-            if self._dht is not None:
-                if not self._dht.addNode(nodeIdentify):
-                    self._gossiper.deleteGossip(nodeIdentifyToBytes(nodeIdentify))
-                    return False
-            return True
+            return self._gossiper.addGossip(nodeIdentifyToBytes(nodeIdentify), nodeIdentify.addr)
             
         if pingAndAddCallback:
             self._runner.pingPongNet.pingWithCallback(
@@ -168,8 +157,6 @@ class NodeGossiper:
         self._gossiper.deleteGossip(
             nodeIdentifyToBytes(nodeIdentify)
         )
-        if self._dht is not None:
-            self._dht.removeNode(nodeIdentify)
 
     @property
     def nodeIdentifies(self) -> set[NodeIdentify]:
@@ -208,14 +195,13 @@ class NodeGossiper:
             )
 
         recvedNodeB = nodeIdentifyToBytes(recvedNode)
-        if recvedNodeB in self._gossiper.gossips and self._dht is not None:
-            self._dht.addNode(recvedNode)
+        if recvedNodeB in self._gossiper.gossips:
             return
         self._addNodesQueue.add(recvedNode)
         self._dataReadyEvent.set()
         self._logger.debug(
             "Node was added to checking queue. nodeId:%s",
-            nodeIdentifyToBytes(recvedNode).hex()
+            recvedNodeB.hex()
         )
 
     @EventListener
@@ -239,8 +225,6 @@ class NodeGossiper:
 
     def _pingCallbackForAddNode(self, nodeIdentify:NodeIdentify) -> None:
         if self.addNode(nodeIdentify):
-            if self._dht is not None:
-                self._dht.addNode(nodeIdentify)
             self._runner.eventsManager.triggerEventSync(
                 NodeAddedToGossiperEvent(nodeIdentify)
             )

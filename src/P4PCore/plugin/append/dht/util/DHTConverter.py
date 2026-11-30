@@ -1,19 +1,20 @@
 import hashlib
 
+from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.plugin.append.dht.protocol.Protocol import DHTConstants
 
 
-def nodeIdFromPublicKey(publicKeyBytes: bytes) -> bytes:
+def nodeIdFromPublicKey(publicKey:HashableEd25519PublicKey) -> bytes:
     """
     Derive a 32-byte DHT node ID from an encoded Ed25519 public key.
 
     :param publicKeyBytes: The Ed25519 public key bytes.
     :return: The 32-byte DHT node ID.
     """
-    return hashlib.sha256(publicKeyBytes).digest()
+    return hashlib.sha256(publicKey.publicKeyBytes).digest()
 
 
-def hashKey(key: bytes) -> bytes:
+def hashKey(key:bytes) -> bytes:
     """
     Hash an arbitrary key unless it is already a 32-byte node ID.
 
@@ -23,7 +24,7 @@ def hashKey(key: bytes) -> bytes:
     return hashlib.sha256(key).digest() if len(key) != DHTConstants.NODE_ID_SIZE else key
 
 
-def xorDistance(left: bytes, right: bytes) -> int:
+def xorDistance(left:bytes, right:bytes) -> int:
     """
     Calculate the integer XOR distance between two 32-byte node IDs.
 
@@ -33,11 +34,11 @@ def xorDistance(left: bytes, right: bytes) -> int:
     :raises ValueError: If either node ID is not 32 bytes.
     """
     if len(left) != DHTConstants.NODE_ID_SIZE or len(right) != DHTConstants.NODE_ID_SIZE:
-        raise ValueError("Node IDs must be 32 bytes")
+        raise ValueError("len(left) == DHTConstants.NODE_ID_SIZE && len(right) == DHTConstants.NODE_ID_SIZE")
     return int.from_bytes(bytes(a ^ b for a, b in zip(left, right)), "big")
 
 
-def bucketIndex(nodeID: bytes, localNodeID: bytes) -> int:
+def bucketIndex(nodeID:bytes, localNodeID:bytes) -> int:
     """
     Calculate the routing-table bucket index for a node ID.
 

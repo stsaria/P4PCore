@@ -22,7 +22,7 @@ class P4PRunner(HasLoop):
         self,
         ed25519Signer:Ed25519Signer | None = None,
         loggerHandlers:list[Handler] | None = None,
-        magic:bytes=b"P4P6",
+        magic:bytes=b"P4P7",
         netV4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
         netV6ListeningAddr:tuple[str, int] | None = ("::", 0),
         secureNetHelloingsMaxSize:int = 100,
@@ -36,7 +36,7 @@ class P4PRunner(HasLoop):
         Create a new instance of P4PRunner.
         :param ed25519Signer: An optional Ed25519Signer instance. If not provided, a new instance will be created.
         :param loggerHandlers: The logging handlers to assign to loggers created by this runner.
-        :param magic: A byte string representing the packet flag. Default is b"P4P6".
+        :param magic: A byte string representing the packet flag. Default is b"P4P7".
         :param netV4ListeningAddr: The IPv4 address for listening packets at Net.
         :param netV6ListeningAddr: The IPv6 address for listening packets at Net.
         :param secureNetHelloingsMaxSize: Maximum size of the ongoing hello handshake cache at SecureNet (> 0).
