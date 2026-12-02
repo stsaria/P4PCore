@@ -154,40 +154,38 @@ class TestNodeGossiper:
         assert all(node in nodeGossiper.nodeIdentifies for node in nodes)
 
     @pytest.mark.asyncio
-    async def testProbeNodesRemovesNodeAfterFailureThreshold(self, monkeypatch):
+    async def testProbeNodesDoesNotAddNodeWhenPingFails(self, monkeypatch):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(runner, nodeFailureThreshold=2)
+        nodeGossiper = NodeGossiper(runner)
         node = _makeNode()
-        assert nodeGossiper.addNode(node)
 
         async def ping(addr, timeoutSeconds=None):
             return None
 
         monkeypatch.setattr(runner.pingPongNet, "ping", ping)
-        await nodeGossiper._probeNodes([node])
-        assert node in nodeGossiper.nodeIdentifies
-
         await nodeGossiper._probeNodes([node])
         assert node not in nodeGossiper.nodeIdentifies
 
     @pytest.mark.asyncio
-    async def testProbeDiscoveryAddrRemovesNodeAfterFailureThreshold(self, monkeypatch):
+    async def testBeginDoesNotProbeBootstrapNodes(self, monkeypatch):
         runner = P4PRunner()
-        nodeGossiper = NodeGossiper(
-            runner,
-            nodeFailureThreshold=2,
-        )
-        node = _makeNode()
-        assert nodeGossiper.addNode(node)
+        bootstrapNode = ("127.0.0.1", 12345)
+        nodeGossiper = NodeGossiper(runner, bootstrapNodes={bootstrapNode})
+        probedAddrs = []
 
         async def ping(addr, timeoutSeconds=None):
-            return None
+            probedAddrs.append(addr)
+            return 0.01
 
         monkeypatch.setattr(runner.pingPongNet, "ping", ping)
-        await nodeGossiper._probeDiscoveryAddr(node.addr)
-
-        await nodeGossiper._probeDiscoveryAddr(node.addr)
-        assert node not in nodeGossiper.nodeIdentifies
+        await runner.begin()
+        try:
+            await nodeGossiper.begin()
+            await asyncio.sleep(0.01)
+            assert probedAddrs == []
+        finally:
+            await nodeGossiper.end()
+            await runner.end()
 
     def testOnWillGossipOnlySendsNodesMatchingRecipientAddressFamily(self):
         runner = P4PRunner()

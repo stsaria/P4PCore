@@ -4,7 +4,6 @@ from collections.abc import Callable
 from socket import AF_INET, AF_INET6
 from typing import Any
 import uuid
-import random
 from uuid import UUID
 
 from P4PCore.P4PRunner import P4PRunner
@@ -39,10 +38,8 @@ class NodeGossiper:
         aliveStorageNodesCount:int=1000,
         pingReusePreviousResult:bool=True,
         bootstrapNodes:set[tuple[str, int]] | None=None,
-        discoveryIntervalSeconds:float=5.0,
         discoveryConcurrency:int=10,
         discoveryPingTimeoutSeconds:float | None=None,
-        nodeFailureThreshold:int=3
     ) -> "NodeGossiper":
         """
         Create a new NodeGossiper instance.
@@ -61,24 +58,18 @@ class NodeGossiper:
         :param aliveStorageNodesCount: The maximum number of alive nodes to store (> 0).
         :param pingReusePreviousResult: Whether to reuse previous alive result if available.
         :param bootstrapNodes: Initial peer addresses to contact for node discovery.
-        :param discoveryIntervalSeconds: Interval between active health-discovery passes (>= 0).
-        :param discoveryConcurrency: Maximum number of discovery probes to run concurrently (> 0).
-        :param discoveryPingTimeoutSeconds: Optional per-probe timeout (<= the runner's ping timeout).
-        :param nodeFailureThreshold: Consecutive probe failures before a stored node is removed (> 0).
+        :param discoveryConcurrency: Maximum number of received-node probes to run concurrently (> 0).
+        :param discoveryPingTimeoutSeconds: Optional received-node probe timeout (<= the runner's ping timeout).
         :return: An initialized NodeGossiper instance.
         """
         if aliveTimeSeconds <= 0:
             raise ValueError("aliveTimeSeconds > 0")
         elif aliveStorageNodesCount <= 0:
             raise ValueError("aliveStorageNodesCount > 0")
-        elif discoveryIntervalSeconds < 0:
-            raise ValueError("discoveryIntervalSeconds >= 0")
         elif discoveryConcurrency <= 0:
             raise ValueError("discoveryConcurrency > 0")
         elif discoveryPingTimeoutSeconds is not None and discoveryPingTimeoutSeconds <= 0:
             raise ValueError("discoveryPingTimeoutSeconds > 0")
-        elif nodeFailureThreshold <= 0:
-            raise ValueError("nodeFailureThreshold > 0")
 
         self._runner:P4PRunner = runner
         self._bootstrapNodes:set[tuple[str, int]] = set(bootstrapNodes or ())
@@ -112,12 +103,8 @@ class NodeGossiper:
         self._dataReadyEvent:Event = Event()
 
         self._checkAndAddNodeLoopTask:Task | None = None
-        self._discoveryLoopTask:Task | None = None
-        self._discoveryIntervalSeconds = discoveryIntervalSeconds
         self._discoveryConcurrency = discoveryConcurrency
         self._discoveryPingTimeoutSeconds = discoveryPingTimeoutSeconds
-        self._nodeFailureThreshold = nodeFailureThreshold
-        self._nodeFailures:dict[tuple[str, int], int] = {}
 
         self._pingReusePreviousResult:bool = pingReusePreviousResult
 
@@ -263,71 +250,16 @@ class NodeGossiper:
                 continue
             node, reachable = result
             if reachable:
-                self._nodeFailures.pop(node.addr, None)
                 self._pingCallbackForAddNode(node)
-            else:
-                failures = self._nodeFailures.get(node.addr, 0) + 1
-                self._nodeFailures[node.addr] = failures
-                if failures >= self._nodeFailureThreshold:
-                    self.deleteNode(node)
-                    self._nodeFailures.pop(node.addr, None)
 
-    async def _discoveryLoop(self) -> None:
-        while not self._endEvent.is_set():
-            await asyncio.sleep(self._discoveryIntervalSeconds)
-            if self._endEvent.is_set():
-                break
-
-            storedNodes = list(self.nodeIdentifies)
-            candidates = storedNodes + [
-                NodeIdentify(
-                    ip=ip,
-                    port=port,
-                    hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
-                )
-                for ip, port in self._bootstrapNodes
-            ]
-            uniqueCandidates = {
-                (node.ip, node.port): node
-                for node in candidates
-            }
-            sample = random.sample(
-                list(uniqueCandidates.values()),
-                min(self._discoveryConcurrency, len(uniqueCandidates)),
-            )
-            storedAddrs = {node.addr for node in storedNodes}
-            await asyncio.gather(*(
-                self._probeDiscoveryAddr(node.addr)
-                for node in sample
-                if node.addr in storedAddrs
-                or node.addr in self._bootstrapNodes
-            ))
-
-    async def _probeDiscoveryAddr(self, addr:tuple[str, int]) -> None:
-        elapsed = await self._runner.pingPongNet.ping(
-            addr,
-            timeoutSeconds=self._discoveryPingTimeoutSeconds,
-        )
-        if elapsed is not None:
-            self._nodeFailures.pop(addr, None)
-            return
-        if addr not in self._bootstrapNodes:
-            failures = self._nodeFailures.get(addr, 0) + 1
-            self._nodeFailures[addr] = failures
-            if failures >= self._nodeFailureThreshold:
-                for node in list(self.nodeIdentifies):
-                    if node.addr == addr:
-                        self.deleteNode(node)
-                self._nodeFailures.pop(addr, None)
     async def begin(self) -> None:
         """
-        Start the gossiper sync task and background node checking loop.
+        Start gossip synchronization and received-node validation.
         """
         self._logger.info("NodeGossiper sync task starting.")
         self._endEvent.clear()
         self._dataReadyEvent.clear()
         self._checkAndAddNodeLoopTask = asyncio.create_task(self._checkAndAddNodeLoop())
-        self._discoveryLoopTask = asyncio.create_task(self._discoveryLoop())
         await self._gossiper.begin()
     
     async def end(self) -> None:
@@ -340,7 +272,4 @@ class NodeGossiper:
             return
         self._endEvent.set()
         self._dataReadyEvent.set()
-        tasks = [self._checkAndAddNodeLoopTask]
-        if self._discoveryLoopTask:
-            tasks.append(self._discoveryLoopTask)
-        await asyncio.gather(*tasks)
+        await self._checkAndAddNodeLoopTask
