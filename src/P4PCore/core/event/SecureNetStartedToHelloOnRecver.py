@@ -20,6 +20,7 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
         self._helloVolume:int = 5
         self._encryptSeqWindowSize:int = 1
         self._timeoutSecOnHello:float = 5
+        self._canceled = False
     @property
     def addr(self) -> tuple[str, int]:
         """
