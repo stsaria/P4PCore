@@ -249,12 +249,11 @@ class SecureNet(NetHandler):
         
         if (pK := self._confirmedAddrsToEd25519PublicKeys.get(addr)) and pK == sendersPubKey:
             return
-        try:
-            await self._events.triggerEvent(
-                startedEvent := SecureNetStartedToHelloOnRecver(addr, sendersPubKey)
-            )
-        except Exception:
-            self._helloings.pop(addr, None)
+        await self._events.triggerEvent(
+            startedEvent := SecureNetStartedToHelloOnRecver(addr, sendersPubKey)
+        )
+        if startedEvent.canceled:
+            self._helloings.pop(addr)
             return
 
         helloStorage.otherPartyEd25519PublicKey = sendersPubKey
