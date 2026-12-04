@@ -109,7 +109,6 @@ class Net(NetHandlerRegistry, HasLoop):
         Start the network server on the configured IPv4 and IPv6 listening addresses.
         """
         loop = asyncio.get_running_loop()
-        self._recvedQueue = Queue(self._semaphoreLimits * 2)
         self._recvedWorkerTasks = [
             asyncio.create_task(self._recvedWorker())
             for _ in range(self._semaphoreLimits)

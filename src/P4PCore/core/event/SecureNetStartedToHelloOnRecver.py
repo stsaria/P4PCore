@@ -18,7 +18,7 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
         self._addr:tuple[str, int] = addr
         self._hashableEd25519PublicKey:HashableEd25519PublicKey = hashableEd25519PublicKey
         self._helloVolume:int = 5
-        self._encryptSeqWindowSize:int = 1
+        self._encryptSeqWindowSize:int = 2048
         self._timeoutSecOnHello:float = 5
         self._canceled = False
     @property

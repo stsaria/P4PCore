@@ -103,7 +103,7 @@ class SecureNet(NetHandler):
         ALREADY_CONNECTED = a()
         ALREADY_CONNECTED_BUT_DIFFERENT_PUBLIC_KEY = a()
         FAILED_FIRST_HELLO = a()
-    async def hello(self, nodeIdentify:NodeIdentify, timeoutSeconds:float | None = 2, firstHelloAttempts:int | None=3, secondHelloVolume:int=1, encryptionSeqWindowSize:int=1) -> HelloResult:
+    async def hello(self, nodeIdentify:NodeIdentify, timeoutSeconds:float | None = 2, firstHelloAttempts:int | None=3, secondHelloVolume:int=1, encryptionSeqWindowSize:int=2048) -> HelloResult:
         """
         Establish a secure connection with the given node.
         :param nodeIdentify: The remote node identity to connect to.
