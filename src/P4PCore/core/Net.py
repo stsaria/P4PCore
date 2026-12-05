@@ -1,6 +1,11 @@
 from __future__ import annotations
 import asyncio
-from asyncio import DatagramTransport, DatagramProtocol, Queue, QueueFull
+from asyncio import DatagramTransport, DatagramProtocol, Task
+from collections import deque
+from collections.abc import Callable
+import warnings
+from socket import AF_INET, AF_INET6, IPPROTO_IPV6, IPV6_V6ONLY, SOCK_DGRAM
+import socket
 
 from P4PCore.common.abstract.HasLoop import HasLoop
 from P4PCore.core.abstract.NetHandler import NetHandler
@@ -8,6 +13,13 @@ from P4PCore.core.abstract.NetHandlerRegistry import NetHandlerRegistry
 from P4PCore.core.event.NetOccurredUnhandledExceptionEvent import NetOccurredUnhandledExceptionEvent
 from P4PCore.common.manager.Events import Events
 from P4PCore.core.protocol.Protocol import SOCKET_BUFFER
+
+# Receive-buffer size requested with SO_RCVBUF (4 MiB).
+# NOTE: Linux caps this at net.core.rmem_max (often 212992 by default),
+# so check `sysctl net.core.rmem_max` and raise it first if needed,
+# e.g. `sudo sysctl -w net.core.rmem_max=8388608`.
+# getsockopt(SO_RCVBUF) returns twice the requested value on Linux.
+SO_RCVBUF_BYTES = 4 * 1024 * 1024
 
 class _NetServerProtocol(DatagramProtocol):
     def __init__(self, net:Net, magic:bytes):
@@ -17,28 +29,39 @@ class _NetServerProtocol(DatagramProtocol):
     def connection_made(self, transport:DatagramTransport):
         self.transport = transport
     def datagram_received(self, data:bytes, addr:tuple[str, int]) -> None:
-        recvedTime = asyncio.get_running_loop().time()
         if len(data) > SOCKET_BUFFER:
             return
         elif data[:len(self._magic)] != self._magic:
             return
-        try:
-            self._net._recvedQueue.put_nowait(
-                (data[len(self._magic):], addr, recvedTime)
-            )
-        except QueueFull:
-            return
+        self._net._onDatagram(
+            data[len(self._magic):],
+            addr,
+            asyncio.get_running_loop().time()
+        )
 
 class Net(NetHandlerRegistry, HasLoop):
     """
     Manage UDP socket setup, packet dispatch, and network lifecycle for the project.
+
+    Received datagrams are dispatched directly: datagram_received appends to an
+    internal deque and a single dispatcher coroutine drains it sequentially,
+    calling each handler in turn. There is no intermediate asyncio.Queue and no
+    pool of worker tasks, so per-packet overhead is one deque append plus the
+    handler calls themselves, and packets are handled in arrival order.
+
+    When reusePort is enabled, both sockets are bound with SO_REUSEPORT so
+    that multiple processes can share the same listening port and the kernel
+    load-balances incoming datagrams between them (per remote address). This
+    requires an explicit non-zero listening port.
     """
     def __init__(
         self,
         events:Events,
         magic:bytes,
-        v4ListeningAddr:tuple[str, int] | None = ("127.0.0.1", 0),
-        v6ListeningAddr:tuple[str, int] | None = None
+        v4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
+        v6ListeningAddr:tuple[str, int] | None = ("::", 0),
+        reusePort:bool = False,
+        rcvBufBytes:int = SO_RCVBUF_BYTES
     ) -> None:
         """
         Initialize a network instance with its event manager and handler registry.
@@ -46,7 +69,12 @@ class Net(NetHandlerRegistry, HasLoop):
         :param magic: A byte string representing the packet flag.
         :param v4ListeningAddr: The IPv4 address for listening packets.
         :param v6ListeningAddr: The IPv6 address for listening packets.
+        :param reusePort: Bind with SO_REUSEPORT to share the listening port
+            between processes. Requires non-zero listening ports.
+        :param rcvBufBytes: Receive-buffer size requested with SO_RCVBUF.
         """
+        if rcvBufBytes <= 0:
+            raise ValueError("rcvBufBytes > 0")
         self._events:Events = events
         self._magic:bytes = magic
 
@@ -57,16 +85,44 @@ class Net(NetHandlerRegistry, HasLoop):
 
         self._v4ListeningAddr:tuple[str, int] | None = v4ListeningAddr
         self._v6ListeningAddr:tuple[str, int] | None = v6ListeningAddr
-        self._semaphoreLimits:int = 100
-        self._recvedQueue:Queue[tuple[bytes, tuple[str, int], float]] = Queue()
-        self._recvedWorkerTasks:list[asyncio.Task] = []
+        self._reusePort:bool = reusePort
+        self._rcvBufBytes:int = rcvBufBytes
+        self._packetInterceptor:Callable[[bytes, tuple[str, int]], bool] | None = None
+        self._pendingDatagrams:deque[tuple[bytes, tuple[str, int], float]] = deque()
+        self._dispatchTask:Task[None] | None = None
     @property
     def semaphoreLimits(self) -> int:
-        """The maximum concurrency allowed for packet handling."""
-        return self._semaphoreLimits
+        """Deprecated alias kept for backward compatibility. It has no
+        effect: packets are dispatched directly without a worker pool."""
+        warnings.warn(
+            "semaphoreLimits is deprecated and has no effect.",
+            DeprecationWarning,
+            stacklevel=2
+        )
+        return 100
     @semaphoreLimits.setter
-    def semaphoreLimits(self, semaphoreLimits:int) -> int:
-        self._semaphoreLimits = semaphoreLimits
+    def semaphoreLimits(self, semaphoreLimits:int) -> None:
+        warnings.warn(
+            "semaphoreLimits is deprecated and has no effect.",
+            DeprecationWarning,
+            stacklevel=2
+        )
+    @property
+    def packetInterceptor(self) -> Callable[[bytes, tuple[str, int]], bool] | None:
+        """Optional hook called for every received datagram before local
+        dispatch. If it returns True, the datagram is consumed and is not
+        dispatched to the local handlers."""
+        return self._packetInterceptor
+    @packetInterceptor.setter
+    def packetInterceptor(self, packetInterceptor:Callable[[bytes, tuple[str, int]], bool] | None) -> None:
+        self._packetInterceptor = packetInterceptor
+    @property
+    def reusePort(self) -> bool:
+        """Whether the listening sockets are bound with SO_REUSEPORT."""
+        return self._reusePort
+    @reusePort.setter
+    def reusePort(self, reusePort:bool) -> None:
+        self._reusePort = reusePort
     def registerHandler(self, handler:NetHandler) -> bool:
         """
         Register a network handler to receive incoming packets.
@@ -96,33 +152,81 @@ class Net(NetHandlerRegistry, HasLoop):
     def isRunning(self) -> bool:
         """
         Determine whether the network server is currently running.
-        :return: True if either IPv4 or IPv6 transport is active.
         """
         v4Running = v4T.is_closing() is False if ((v4 := self._protocolV4) and (v4T := v4.transport)) else False
         v6Running = v6T.is_closing() is False if ((v6 := self._protocolV6) and (v6T := v6.transport)) else False
-        return v4Running or v6Running # If v4Running is False and v4is_closing() is True, v6 may be not supported by system but net is still running, so use "or" instead of "and". The opposite is a very special enviroment at present but this line may be correct for the future.
+        return v4Running or v6Running
+
+    def _setRcvBuf(self, transport) -> None:
+        sock = transport.get_extra_info('socket') if transport is not None else None
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._rcvBufBytes)
+
+    def _makeSocket(self, family:int, addr:tuple[str, int]):
+        sock = socket.socket(family, SOCK_DGRAM)
+        if family == AF_INET6:
+            sock.setsockopt(IPPROTO_IPV6, IPV6_V6ONLY, 1)
+        if self._reusePort:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._rcvBufBytes)
+        sock.bind(addr)
+        sock.setblocking(False)
+        return sock
+
+    def _onDatagram(self, data:bytes, addr:tuple[str, int], recvedTime:float) -> None:
+        if self._packetInterceptor is not None and self._packetInterceptor(data, addr):
+            return
+        self._pendingDatagrams.append((data, addr, recvedTime))
+        if self._dispatchTask is None or self._dispatchTask.done():
+            self._dispatchTask = asyncio.ensure_future(self._dispatchLoop())
+
+    async def _dispatchLoop(self) -> None:
+        while self._pendingDatagrams:
+            data, addr, recvedTime = self._pendingDatagrams.popleft()
+            for handler in self._handlers:
+                try:
+                    await handler.handle(data, addr)
+                except Exception as e:
+                    await self._events.triggerEvent(
+                        NetOccurredUnhandledExceptionEvent(
+                            e,
+                            data,
+                            addr,
+                            recvedTime
+                        )
+                    )
 
     async def begin(self) -> None:
         """
         Start the network server on the configured IPv4 and IPv6 listening addresses.
         """
+        if self._reusePort:
+            for addr in (self._v4ListeningAddr, self._v6ListeningAddr):
+                if addr is not None and addr[1] == 0:
+                    raise ValueError("reusePort requires an explicit non-zero listening port.")
         loop = asyncio.get_running_loop()
-        self._recvedQueue = Queue(self._semaphoreLimits * 2)
-        self._recvedWorkerTasks = [
-            asyncio.create_task(self._recvedWorker())
-            for _ in range(self._semaphoreLimits)
-        ]
 
         if self._v4ListeningAddr:
-            _, self._protocolV4 = await loop.create_datagram_endpoint(
-                lambda: _NetServerProtocol(self, self._magic),
-                local_addr=self._v4ListeningAddr
-            )
+            if self._reusePort:
+                sockV4 = self._makeSocket(AF_INET, self._v4ListeningAddr)
+                transportV4, self._protocolV4 = await loop.create_datagram_endpoint(
+                    lambda: _NetServerProtocol(self, self._magic),
+                    sock=sockV4
+                )
+            else:
+                transportV4, self._protocolV4 = await loop.create_datagram_endpoint(
+                    lambda: _NetServerProtocol(self, self._magic),
+                    local_addr=self._v4ListeningAddr
+                )
+            self._setRcvBuf(transportV4)
         if self._v6ListeningAddr:
-            _, self._protocolV6 = await loop.create_datagram_endpoint(
+            sockV6 = self._makeSocket(AF_INET6, self._v6ListeningAddr)
+            transportV6, self._protocolV6 = await loop.create_datagram_endpoint(
                 lambda: _NetServerProtocol(self, self._magic),
-                local_addr=self._v6ListeningAddr
+                sock=sockV6
             )
+            self._setRcvBuf(transportV6)
 
     async def end(self) -> None:
         """
@@ -132,27 +236,11 @@ class Net(NetHandlerRegistry, HasLoop):
             v4T.close()
         if (v6 := self._protocolV6) and (v6T := v6.transport):
             v6T.close()
-        for task in self._recvedWorkerTasks:
-            task.cancel()
-        if self._recvedWorkerTasks:
-            await asyncio.gather(*self._recvedWorkerTasks, return_exceptions=True)
-        self._recvedWorkerTasks.clear()
-
-    async def _recvedWorker(self) -> None:
-        while True:
-            data, addr, recvedTime = await self._recvedQueue.get()
+        if self._dispatchTask is not None:
+            self._dispatchTask.cancel()
             try:
-                for handler in self._handlers:
-                    try:
-                        await handler.handle(data, addr)
-                    except Exception as e:
-                        await self._events.triggerEvent(
-                            NetOccurredUnhandledExceptionEvent(
-                                e,
-                                data,
-                                addr,
-                                recvedTime
-                            )
-                        )
-            finally:
-                self._recvedQueue.task_done()
+                await self._dispatchTask
+            except asyncio.CancelledError:
+                pass
+            self._dispatchTask = None
+        self._pendingDatagrams.clear()

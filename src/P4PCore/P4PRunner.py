@@ -1,5 +1,4 @@
 import logging
-from asyncio import Lock
 from logging import Handler, Logger
 
 from P4PCore.common.abstract.HasLoop import HasLoop
@@ -9,7 +8,6 @@ from P4PCore.core.SecureNet import SecureNet
 from P4PCore.core.UserNet import UserNet
 from P4PCore.common.manager.Events import Events
 from P4PCore.common.model.Ed25519Signer import Ed25519Signer
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
 from P4PCore.common.util.BytesCoverter import itob
 
@@ -25,8 +23,8 @@ class P4PRunner(HasLoop):
         ed25519Signer:Ed25519Signer | None = None,
         loggerHandlers:list[Handler] | None = None,
         magic:bytes=b"P4P6",
-        netV4ListeningAddr:tuple[str, int] | None = ("127.0.0.1", 0),
-        netV6ListeningAddr:tuple[str, int] | None = None,
+        netV4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
+        netV6ListeningAddr:tuple[str, int] | None = ("::", 0),
         secureNetHelloingsMaxSize:int = 100,
         secureNetHelloingsTimeoutSeconds:float = 4,
         pingPongNetPingAliveTimeSeconds:float = 5.0,

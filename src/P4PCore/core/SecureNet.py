@@ -5,7 +5,6 @@ from enum import auto as a
 from collections.abc import Callable
 from cachetools import TTLCache
 
-from P4PCore.core.abstract.NetHandlerRegistry import NetHandlerRegistry
 from P4PCore.core.UserNet import UserNet
 from P4PCore.core.event.SecureNetFinishedToHelloOnRecverEvent import SecureNetFinishedToHelloOnRecverEvent, SecureNetFinishedToHelloOnRecverEventResult
 from P4PCore.core.event.SecureNetStartedToHelloOnRecver import SecureNetStartedToHelloOnRecver
@@ -104,7 +103,7 @@ class SecureNet(NetHandler):
         ALREADY_CONNECTED = a()
         ALREADY_CONNECTED_BUT_DIFFERENT_PUBLIC_KEY = a()
         FAILED_FIRST_HELLO = a()
-    async def hello(self, nodeIdentify:NodeIdentify, timeoutSeconds:float | None = 2, firstHelloAttempts:int | None=3, secondHelloVolume:int=1, encryptionSeqWindowSize:int=1) -> HelloResult:
+    async def hello(self, nodeIdentify:NodeIdentify, timeoutSeconds:float | None = 2, firstHelloAttempts:int | None=3, secondHelloVolume:int=1, encryptionSeqWindowSize:int=2048) -> HelloResult:
         """
         Establish a secure connection with the given node.
         :param nodeIdentify: The remote node identity to connect to.
@@ -250,12 +249,11 @@ class SecureNet(NetHandler):
         
         if (pK := self._confirmedAddrsToEd25519PublicKeys.get(addr)) and pK == sendersPubKey:
             return
-        try:
-            await self._events.triggerEvent(
-                startedEvent := SecureNetStartedToHelloOnRecver(addr, sendersPubKey)
-            )
-        except Exception:
-            self._helloings.pop(addr, None)
+        await self._events.triggerEvent(
+            startedEvent := SecureNetStartedToHelloOnRecver(addr, sendersPubKey)
+        )
+        if startedEvent.canceled:
+            self._helloings.pop(addr)
             return
 
         helloStorage.otherPartyEd25519PublicKey = sendersPubKey

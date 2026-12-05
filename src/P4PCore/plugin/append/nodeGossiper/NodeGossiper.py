@@ -1,13 +1,14 @@
-from asyncio import Event, AbstractEventLoop, Task
+from asyncio import Event, Task
 import asyncio
-from enum import IntEnum
+from collections.abc import Callable
+from socket import AF_INET, AF_INET6
+from typing import Any
 import uuid
 from uuid import UUID
-from cachetools import TTLCache
 
 from P4PCore.P4PRunner import P4PRunner
+from P4PCore.plugin.append.nodeGossiper.event.NodeWillGossipEvent import NodeWillGossipEvent
 from P4PCore.plugin.base.gossiper.Gossiper import Gossiper
-from P4PCore.core.protocol.Protocol import SecurePacketElementSize
 from P4PCore.common.manager.Events import EventListener
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.common.util.BytesCoverter import *
@@ -19,13 +20,6 @@ from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import No
 BASE_PLUGIN_UUID_HEX = "27416bf84dbd4a448cc12adf238aa5f6"
 PROTOCOL_VERSION = "1"
 PLUGIN_UUID = uuid.uuid5(UUID(hex=BASE_PLUGIN_UUID_HEX), PROTOCOL_VERSION)
-
-GOSSIP_SIZE = (
-    NodeGossiperPacketElementSize.IP_ADDR_FAMILY
-    +NodeGossiperPacketElementSize.IP
-    +NodeGossiperPacketElementSize.PORT
-    +SecurePacketElementSize.ED25519_PUBLIC_KEY
-)
 
 class NodeGossiper:
     """
@@ -43,7 +37,9 @@ class NodeGossiper:
         aliveTimeSeconds:float=30.0,
         aliveStorageNodesCount:int=1000,
         pingReusePreviousResult:bool=True,
-        bootstrapNodes:set[tuple[str, int]] | None=None
+        bootstrapNodes:set[tuple[str, int]] | None=None,
+        discoveryConcurrency:int=10,
+        discoveryPingTimeoutSeconds:float | None=None,
     ) -> "NodeGossiper":
         """
         Create a new NodeGossiper instance.
@@ -62,12 +58,18 @@ class NodeGossiper:
         :param aliveStorageNodesCount: The maximum number of alive nodes to store (> 0).
         :param pingReusePreviousResult: Whether to reuse previous alive result if available.
         :param bootstrapNodes: Initial peer addresses to contact for node discovery.
+        :param discoveryConcurrency: Maximum number of received-node probes to run concurrently (> 0).
+        :param discoveryPingTimeoutSeconds: Optional received-node probe timeout (<= the runner's ping timeout).
         :return: An initialized NodeGossiper instance.
         """
         if aliveTimeSeconds <= 0:
             raise ValueError("aliveTimeSeconds > 0")
         elif aliveStorageNodesCount <= 0:
             raise ValueError("aliveStorageNodesCount > 0")
+        elif discoveryConcurrency <= 0:
+            raise ValueError("discoveryConcurrency > 0")
+        elif discoveryPingTimeoutSeconds is not None and discoveryPingTimeoutSeconds <= 0:
+            raise ValueError("discoveryPingTimeoutSeconds > 0")
 
         self._runner:P4PRunner = runner
         self._bootstrapNodes:set[tuple[str, int]] = set(bootstrapNodes or ())
@@ -90,8 +92,10 @@ class NodeGossiper:
                     port=0,
                     hashableEd25519PublicKey=runner.ed25519Signer.publicKey
                 )
-            )
+            ),
+            willGossipEventClass=NodeWillGossipEvent
         )
+
         self._logger = self._runner.getLogger("NodeGossiper")
         self._addNodesQueue:set[NodeIdentify] = set()
 
@@ -99,12 +103,14 @@ class NodeGossiper:
         self._dataReadyEvent:Event = Event()
 
         self._checkAndAddNodeLoopTask:Task | None = None
+        self._discoveryConcurrency = discoveryConcurrency
+        self._discoveryPingTimeoutSeconds = discoveryPingTimeoutSeconds
 
         self._pingReusePreviousResult:bool = pingReusePreviousResult
 
         self._runner.eventsManager.registerListener(self)
     
-    def addNode(self, nodeIdentify:NodeIdentify) -> bool:
+    def addNode(self, nodeIdentify:NodeIdentify, pingAndAddCallback:Callable[[], Any] | None = None) -> bool:
         """
         Add a node to the gossiper and node storage.
 
@@ -112,15 +118,22 @@ class NodeGossiper:
         the storage operation is rolled back.
 
         :param nodeIdentify: The NodeIdentify object of the node to add.
+        :param pingAndAddCallback A callback function to be executed after the node is successfully added and pinged. If None, no callback is executed.
         :return: Details on whether the node was successfully added.
         """
-        if not self._gossiper.addGossip(
-            nodeIdentifyToBytes(nodeIdentify),
-            nodeIdentify.addr
-        ):
-            return False
-
-        return True
+        def f():
+            return self._gossiper.addGossip(nodeIdentifyToBytes(nodeIdentify), nodeIdentify.addr)
+            
+        if pingAndAddCallback:
+            self._runner.pingPongNet.pingWithCallback(
+                nodeIdentify.addr,
+                self._pingReusePreviousResult,
+                lambda _: f() and pingAndAddCallback(),
+                None
+            )
+            return True
+        else:
+            return f()
     
     def deleteNode(self, nodeIdentify:NodeIdentify) -> None:
         """
@@ -167,13 +180,35 @@ class NodeGossiper:
                 port=event.addr[1],
                 hashableEd25519PublicKey=recvedNode.hashableEd25519PublicKey
             )
-        
+
+        recvedNodeB = nodeIdentifyToBytes(recvedNode)
+        if recvedNodeB in self._gossiper.gossips:
+            return
         self._addNodesQueue.add(recvedNode)
         self._dataReadyEvent.set()
         self._logger.debug(
             "Node was added to checking queue. nodeId:%s",
-            nodeIdentifyToBytes(recvedNode).hex()
+            recvedNodeB.hex()
         )
+
+    @EventListener
+    def onWillGossip(
+        self,
+        event: NodeWillGossipEvent
+    ) -> None:
+        familySize = NodeGossiperPacketElementSize.IP_ADDR_FAMILY
+        willRecvNodeAddrFamilyB = itob(
+            AF_INET6 if ":" in event.to[0] else AF_INET,
+            familySize
+        )
+        payload = event.gossipContent
+        payloadSize = len(payload)
+        mv = memoryview(payload)
+        fixedPayload = bytearray(mv[:GOSSIP_SIZE])
+        for start in range(GOSSIP_SIZE, payloadSize-GOSSIP_SIZE+1, GOSSIP_SIZE):
+            if mv[start : start + familySize] == willRecvNodeAddrFamilyB:
+                fixedPayload.extend(mv[start : start + GOSSIP_SIZE])
+        event.gossipContent = bytes(fixedPayload)
 
     def _pingCallbackForAddNode(self, nodeIdentify:NodeIdentify) -> None:
         if self.addNode(nodeIdentify):
@@ -188,20 +223,42 @@ class NodeGossiper:
                 if self._endEvent.is_set():
                     break
                 continue
-            nodeIdentify = self._addNodesQueue.pop()
-            addr = nodeIdentify.addr
-            self._runner.pingPongNet.pingWithCallback(
-                addr,
-                self._pingReusePreviousResult,
 
-                self._pingCallbackForAddNode,
-                nodeIdentify
+            batch = [
+                self._addNodesQueue.pop()
+                for _ in range(min(self._discoveryConcurrency, len(self._addNodesQueue)))
+            ]
+            await self._probeNodes(batch)
+
+    async def _probeNodes(self, nodes:list[NodeIdentify]) -> None:
+        if not nodes:
+            return
+
+        async def probe(node:NodeIdentify) -> tuple[NodeIdentify, bool]:
+            elapsed = await self._runner.pingPongNet.ping(
+                node.addr,
+                timeoutSeconds=self._discoveryPingTimeoutSeconds,
             )
+            return node, elapsed is not None
+
+        results = await asyncio.gather(
+            *(probe(node) for node in nodes),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                continue
+            node, reachable = result
+            if reachable:
+                self._pingCallbackForAddNode(node)
+
     async def begin(self) -> None:
         """
-        Start the gossiper sync task and background node checking loop.
+        Start gossip synchronization and received-node validation.
         """
         self._logger.info("NodeGossiper sync task starting.")
+        self._endEvent.clear()
+        self._dataReadyEvent.clear()
         self._checkAndAddNodeLoopTask = asyncio.create_task(self._checkAndAddNodeLoop())
         await self._gossiper.begin()
     
