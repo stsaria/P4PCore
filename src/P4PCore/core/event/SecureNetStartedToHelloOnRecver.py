@@ -4,6 +4,7 @@ from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicK
 class SecureNetStartedToHelloOnRecver(P4PEvent):
     """
     Event fired when the receiver starts the secure hello process for a node.
+    If you don't want to accept the hello, you can call the cancel() method to prevent the hello process from proceeding.
     """
     @staticmethod
     def isAsync() -> bool:
@@ -17,8 +18,9 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
         self._addr:tuple[str, int] = addr
         self._hashableEd25519PublicKey:HashableEd25519PublicKey = hashableEd25519PublicKey
         self._helloVolume:int = 5
-        self._encryptSeqWindowSize:int = 1
+        self._encryptSeqWindowSize:int = 2048
         self._timeoutSecOnHello:float = 5
+        self._canceled = False
     @property
     def addr(self) -> tuple[str, int]:
         """
@@ -64,3 +66,14 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
         if timeoutSec < 0:
             raise ValueError("timeoutSec >= 0")
         self._timeoutSecOnHello = timeoutSec
+    @property
+    def canceled(self) -> bool:
+        """
+        Whether the event has been canceled. If True, the hello process will not proceed.
+        """
+        return self._canceled
+    def cancel(self) -> None:
+        """
+        Cancel the event, preventing the hello process from proceeding.
+        """
+        self._canceled = True
