@@ -127,11 +127,15 @@ class Gossiper(NetHandler, HasLoop):
         return list(self._gossipBytesToFoundTimesAndAddrs)
 
     async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
-        for _ in range(self._maximumGossipCountPerMessage):
+        maxCount = self._maximumGossipCountPerMessage + (
+            len(self._requiredGossip) // self._gossipLength
+        )
+        for _ in range(maxCount):
             if len(data) < self._gossipLength:
                 return
             gossip, data = BytesSplitter.split(data, self._gossipLength, includeRest=True)
             if gossip in self._gossipBytesToFoundTimesAndAddrs:
+                self._gossipBytesToFoundTimesAndAddrs[gossip] = self._gossipBytesToFoundTimesAndAddrs[gossip]
                 continue
             await self._runner.eventsManager.triggerEvent(
                 self._gossipRecvedEventClass(gossip, addr)
