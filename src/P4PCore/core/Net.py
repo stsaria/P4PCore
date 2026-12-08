@@ -14,13 +14,6 @@ from P4PCore.core.event.NetOccurredUnhandledExceptionEvent import NetOccurredUnh
 from P4PCore.common.manager.Events import Events
 from P4PCore.core.protocol.Protocol import SOCKET_BUFFER
 
-# Receive-buffer size requested with SO_RCVBUF (4 MiB).
-# NOTE: Linux caps this at net.core.rmem_max (often 212992 by default),
-# so check `sysctl net.core.rmem_max` and raise it first if needed,
-# e.g. `sudo sysctl -w net.core.rmem_max=8388608`.
-# getsockopt(SO_RCVBUF) returns twice the requested value on Linux.
-SO_RCVBUF_BYTES = 4 * 1024 * 1024
-
 class _NetServerProtocol(DatagramProtocol):
     def __init__(self, net:Net, magic:bytes):
         self._net:Net = net
@@ -61,7 +54,7 @@ class Net(NetHandlerRegistry, HasLoop):
         v4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
         v6ListeningAddr:tuple[str, int] | None = ("::", 0),
         reusePort:bool = False,
-        rcvBufBytes:int = SO_RCVBUF_BYTES
+        rcvBufBytes:int = 4 * 1024 * 1024
     ) -> None:
         """
         Initialize a network instance with its event manager and handler registry.
@@ -123,6 +116,18 @@ class Net(NetHandlerRegistry, HasLoop):
     @reusePort.setter
     def reusePort(self, reusePort:bool) -> None:
         self._reusePort = reusePort
+    @property
+    def rcvBufBytes(self) -> int:
+        """Receive-buffer size requested with SO_RCVBUF."""
+        return self._rcvBufBytes
+    @rcvBufBytes.setter
+    def rcvBufBytes(self, rcvBufBytes:int) -> None:
+        if rcvBufBytes <= 0:
+            raise ValueError("rcvBufBytes > 0")
+        self._rcvBufBytes = rcvBufBytes
+        for protocol in (self._protocolV4, self._protocolV6):
+            if protocol is not None and protocol.transport is not None:
+                self._setRcvBuf(protocol.transport)
     def registerHandler(self, handler:NetHandler) -> bool:
         """
         Register a network handler to receive incoming packets.

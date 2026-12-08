@@ -25,6 +25,8 @@ class P4PRunner(HasLoop):
         magic:bytes=b"P4P6",
         netV4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
         netV6ListeningAddr:tuple[str, int] | None = ("::", 0),
+        netReusePort:bool = False,
+        netRcvBufBytes:int = 4 * 1024 * 1024,
         secureNetHelloingsMaxSize:int = 100,
         secureNetHelloingsTimeoutSeconds:float = 4,
         pingPongNetPingAliveTimeSeconds:float = 5.0,
@@ -39,6 +41,8 @@ class P4PRunner(HasLoop):
         :param magic: A byte string representing the packet flag. Default is b"P4P6".
         :param netV4ListeningAddr: The IPv4 address for listening packets at Net.
         :param netV6ListeningAddr: The IPv6 address for listening packets at Net.
+        :param netReusePort: Bind listening sockets with SO_REUSEPORT to share explicit non-zero ports.
+        :param netRcvBufBytes: Receive-buffer size requested with SO_RCVBUF (> 0).
         :param secureNetHelloingsMaxSize: Maximum size of the ongoing hello handshake cache at SecureNet (> 0).
         :param secureNetHelloingsTimeoutSeconds: Timeout in seconds for the hello handshake cache TTL at SecureNet (> 0).
         :param pingPongNetPingAliveTimeSeconds: The time in seconds to wait for ping responses at PingPongNet (> 0).
@@ -59,7 +63,9 @@ class P4PRunner(HasLoop):
             self._events,
             self._magic,
             v4ListeningAddr=netV4ListeningAddr,
-            v6ListeningAddr=netV6ListeningAddr
+            v6ListeningAddr=netV6ListeningAddr,
+            reusePort=netReusePort,
+            rcvBufBytes=netRcvBufBytes
         )
         self._baseUserNet:UserNet = UserNet(PacketElementSize.PACKET_FLAG, registry=self._net)
         self._secureNet:SecureNet = SecureNet(

@@ -1,5 +1,6 @@
 import pytest
 import asyncio
+import socket
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.core.abstract.NetHandler import NetHandler
@@ -14,6 +15,138 @@ class TestNet:
     def testNetCreate(self):
         net = Net(Events(), MAGIC)
         assert net.isRunning() is False
+        assert net.reusePort is False
+        assert net.rcvBufBytes == 4 * 1024 * 1024
+
+    def testRcvBufBytesProperty(self):
+        net = Net(Events(), MAGIC, rcvBufBytes=1024)
+        assert net.rcvBufBytes == 1024
+
+        net.rcvBufBytes = 2048
+        assert net.rcvBufBytes == 2048
+
+    @pytest.mark.parametrize("rcvBufBytes", [0, -1])
+    def testRcvBufBytesRejectsNonPositiveConstructorValue(self, rcvBufBytes):
+        with pytest.raises(ValueError, match="rcvBufBytes > 0"):
+            Net(Events(), MAGIC, rcvBufBytes=rcvBufBytes)
+
+    @pytest.mark.parametrize("rcvBufBytes", [0, -1])
+    def testRcvBufBytesRejectsNonPositivePropertyValue(self, rcvBufBytes):
+        net = Net(Events(), MAGIC)
+
+        with pytest.raises(ValueError, match="rcvBufBytes > 0"):
+            net.rcvBufBytes = rcvBufBytes
+
+        assert net.rcvBufBytes == 4 * 1024 * 1024
+
+    @pytest.mark.asyncio
+    async def testRcvBufBytesPropertyUpdatesRunningSockets(self):
+        net = Net(
+            Events(),
+            MAGIC,
+            v4ListeningAddr=("127.0.0.1", 0),
+            v6ListeningAddr=None
+        )
+        updatedTransports = []
+        net._setRcvBuf = updatedTransports.append
+
+        try:
+            await net.begin()
+            updatedTransports.clear()
+            net.rcvBufBytes = 65536
+
+            assert net.rcvBufBytes == 65536
+            assert updatedTransports == [net._protocolV4.transport]
+        finally:
+            await net.end()
+
+    def testReusePortProperty(self):
+        net = Net(Events(), MAGIC, reusePort=True)
+        assert net.reusePort is True
+
+        net.reusePort = False
+        assert net.reusePort is False
+
+    def testP4PRunnerDefaultsReusePortToFalse(self):
+        runner = P4PRunner(
+            netV4ListeningAddr=("127.0.0.1", 0),
+            netV6ListeningAddr=None
+        )
+        assert runner.net.reusePort is False
+
+    def testP4PRunnerPassesReusePortToNet(self):
+        runner = P4PRunner(
+            netV4ListeningAddr=("127.0.0.1", 0),
+            netV6ListeningAddr=None,
+            netReusePort=True
+        )
+        assert runner.net.reusePort is True
+
+    def testP4PRunnerDefaultsRcvBufBytes(self):
+        runner = P4PRunner(
+            netV4ListeningAddr=("127.0.0.1", 0),
+            netV6ListeningAddr=None
+        )
+        assert runner.net.rcvBufBytes == 4 * 1024 * 1024
+
+    def testP4PRunnerPassesRcvBufBytesToNet(self):
+        runner = P4PRunner(
+            netV4ListeningAddr=("127.0.0.1", 0),
+            netV6ListeningAddr=None,
+            netRcvBufBytes=65536
+        )
+        assert runner.net.rcvBufBytes == 65536
+
+    @pytest.mark.asyncio
+    async def testReusePortRequiresExplicitListeningPort(self):
+        net = Net(
+            Events(),
+            MAGIC,
+            v4ListeningAddr=("127.0.0.1", 0),
+            v6ListeningAddr=None,
+            reusePort=True
+        )
+
+        with pytest.raises(ValueError, match="reusePort requires an explicit non-zero listening port"):
+            await net.begin()
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not hasattr(socket, "SO_REUSEPORT"),
+        reason="SO_REUSEPORT is unavailable on this platform"
+    )
+    async def testReusePortSocketOptionAllowsSharedListeningPort(self):
+        reservation = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+        reservation.close()
+
+        net1 = Net(
+            Events(),
+            MAGIC,
+            v4ListeningAddr=("127.0.0.1", port),
+            v6ListeningAddr=None,
+            reusePort=True
+        )
+        net2 = Net(
+            Events(),
+            MAGIC,
+            v4ListeningAddr=("127.0.0.1", port),
+            v6ListeningAddr=None,
+            reusePort=True
+        )
+
+        try:
+            await net1.begin()
+            await net2.begin()
+
+            sock1 = net1._protocolV4.transport.get_extra_info("socket")
+            sock2 = net2._protocolV4.transport.get_extra_info("socket")
+            assert sock1.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT) == 1
+            assert sock2.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT) == 1
+        finally:
+            await net1.end()
+            await net2.end()
 
     @pytest.mark.asyncio
     async def testNetBeginAndEnd(self):
