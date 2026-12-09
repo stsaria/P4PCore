@@ -34,6 +34,13 @@ class UserNet(NetHandler):
         self._handlers[flag] = handler
         return True
 
+    def getHandlers(self) -> dict[bytes, NetHandler]:
+        """
+        Get the dictionary of registered handlers.
+        :return: A dictionary mapping flags to their corresponding NetHandlers.
+        """
+        return self._handlers.copy()
+
     def deleteHandler(self, flag:bytes) -> NetHandler | None:
         """
         Delete a NetHandler for a given flag.
