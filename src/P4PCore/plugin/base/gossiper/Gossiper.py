@@ -16,7 +16,6 @@ from P4PCore.common.abstract.HasLoop import HasLoop
 from P4PCore.common.manager.MinCountTTLCache import MinCountTTLCache
 from P4PCore.plugin.base.gossiper.event.WillGossipEvent import WillGossipEvent
 
-
 class Gossiper(NetHandler, HasLoop):
     """
     Coordinate gossip propagation and garbage collection across peers in the P4P network.
@@ -182,7 +181,7 @@ class Gossiper(NetHandler, HasLoop):
             payload = self._requiredGossip + b"".join(
                 gossip[0]
                 for gossip in selectedGossips
-                if gossip[1][1] != addr
+                if gossip[1] is None or gossip[1][1] != addr
             )
 
             self._gossip(addr, payload)

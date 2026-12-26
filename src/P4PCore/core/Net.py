@@ -84,23 +84,6 @@ class Net(NetHandlerRegistry, HasLoop):
         self._pendingDatagrams:deque[tuple[bytes, tuple[str, int], float]] = deque()
         self._dispatchTask:Task[None] | None = None
     @property
-    def semaphoreLimits(self) -> int:
-        """Deprecated alias kept for backward compatibility. It has no
-        effect: packets are dispatched directly without a worker pool."""
-        warnings.warn(
-            "semaphoreLimits is deprecated and has no effect.",
-            DeprecationWarning,
-            stacklevel=2
-        )
-        return 100
-    @semaphoreLimits.setter
-    def semaphoreLimits(self, semaphoreLimits:int) -> None:
-        warnings.warn(
-            "semaphoreLimits is deprecated and has no effect.",
-            DeprecationWarning,
-            stacklevel=2
-        )
-    @property
     def packetInterceptor(self) -> Callable[[bytes, tuple[str, int]], bool] | None:
         """Optional hook called for every received datagram before local
         dispatch. If it returns True, the datagram is consumed and is not

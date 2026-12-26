@@ -4,8 +4,8 @@ from enum import IntEnum
 class DHTPacketType(IntEnum):
     PING = 1
     PONG = 2
-    FIND_NODE = 3
-    FIND_NODE_RESPONSE = 4
+    FIND_CONTACT = 3
+    FIND_CONTACT_RESPONSE = 4
     FIND_VALUE = 5
     FIND_VALUE_RESPONSE = 6
     STORE = 7
@@ -14,10 +14,10 @@ class DHTPacketType(IntEnum):
 
 class DHTConstants:
     PACKET_TYPE_SIZE = 1
-    NODE_ID_SIZE = 32
-    NODE_ID_BITS = NODE_ID_SIZE * 8
+    ID_SIZE = 32
+    ID_BITS = ID_SIZE * 8
     RPC_ID_SIZE = 16
-    NODE_COUNT_SIZE = 2
+    CONTACT_COUNT_SIZE = 2
     VALUE_FLAG_SIZE = 1
     VALUE_FOUND = 1
     VALUE_NOT_FOUND = 0
