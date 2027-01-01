@@ -96,6 +96,8 @@ class DHT(NetHandler, HasLoop):
 
         if not runner.userNet.registerHandler(self._uuidFlag.bytes, self):
             raise Exception("Failed to register the DHT handler")
+        if not runner.fragmentNet.registerHandler(self):
+            raise Exception("Failed to register the DHT fragment handler")
 
     @property
     def localId(self) -> bytes:
@@ -186,7 +188,7 @@ class DHT(NetHandler, HasLoop):
         )
 
     def _send(self, payload:bytes, addr:tuple[str, int]) -> bool:
-        return self._runner.net.sendTo(
+        return self._runner.fragmentNet.sendTo(
             itob(PacketFlag.USER, PacketElementSize.PACKET_FLAG)
             +self._uuidFlag.bytes
             +payload,
@@ -216,6 +218,13 @@ class DHT(NetHandler, HasLoop):
         return contact
 
     async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
+        fullPacketHeader = (
+            itob(PacketFlag.USER, PacketElementSize.PACKET_FLAG)
+            +self._uuidFlag.bytes
+        )
+        if data.startswith(fullPacketHeader):
+            data = data[len(fullPacketHeader):]
+
         rpcHeaderSize = DHTConstants.PACKET_TYPE_SIZE+DHTConstants.RPC_ID_SIZE
         if len(data) < rpcHeaderSize:
             return

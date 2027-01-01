@@ -3,6 +3,7 @@ from logging import Handler, Logger
 
 from P4PCore.common.abstract.HasLoop import HasLoop
 from P4PCore.core.Net import Net
+from P4PCore.core.FragmentNet import FragmentNet
 from P4PCore.core.PingPongNet import PingPongNet
 from P4PCore.core.SecureNet import SecureNet
 from P4PCore.core.UserNet import UserNet
@@ -67,9 +68,11 @@ class P4PRunner(HasLoop):
             reusePort=netReusePort,
             rcvBufBytes=netRcvBufBytes
         )
+        self._fragmentNet:FragmentNet = FragmentNet(self._net, registry=self._net)
         self._baseUserNet:UserNet = UserNet(PacketElementSize.PACKET_FLAG, registry=self._net)
         self._secureNet:SecureNet = SecureNet(
             self._net,
+            self._fragmentNet,
             self._baseUserNet,
             self._signer,
             self.getLogger,
@@ -78,6 +81,7 @@ class P4PRunner(HasLoop):
             secureNetHelloingsMaxSize,
             secureNetHelloingsTimeoutSeconds
         )
+        self._fragmentNet.registerHandler(self._secureNet)
         self._pingPongNet:PingPongNet = PingPongNet(
             self._net,
             self._baseUserNet,
@@ -114,6 +118,10 @@ class P4PRunner(HasLoop):
         A net instance.
         """
         return self._net
+    @property
+    def fragmentNet(self) -> FragmentNet:
+        """The optional fragmented-datagram layer."""
+        return self._fragmentNet
     @property
     def baseUserNet(self) -> UserNet:
         """

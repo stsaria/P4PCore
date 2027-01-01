@@ -1,13 +1,12 @@
 import pytest
 import asyncio
-import os
 import socket
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.core.Net import Net
 from P4PCore.common.manager.Events import Events
-from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
+from P4PCore.core.protocol.Protocol import SOCKET_BUFFER, PacketElementSize, PacketFlag
 from P4PCore.common.util.BytesCoverter import itob
 
 MAGIC = b"P4P5"
@@ -177,6 +176,19 @@ class TestNet:
         await net.end()
         await asyncio.sleep(0.1)
 
+    @pytest.mark.asyncio
+    async def testNetSendToRejectsPayloadLargerThanOneDatagram(self):
+        net = Net(Events(), MAGIC, ("127.0.0.1", 0), None)
+
+        await net.begin()
+        try:
+            assert not net.sendTo(
+                b"x" * (SOCKET_BUFFER - len(MAGIC) + 1),
+                ("127.0.0.1", 8080),
+            )
+        finally:
+            await net.end()
+
 class TestNetHandlerCommunication:
     @pytest.mark.asyncio
     async def testFullCommunication(self):
@@ -207,34 +219,3 @@ class TestNetHandlerCommunication:
         await asyncio.sleep(0.1)
         assert len(handler.receivedData) == 1
         assert handler.receivedData[0] == testData
-
-    @pytest.mark.asyncio
-    async def testFragmentedCommunication(self):
-        net = Net(Events(), MAGIC)
-
-        class TestNetHandler(NetHandler):
-            def __init__(self):
-                self.receivedData = []
-
-            async def handle(self, data: bytes, _: tuple[str, int]) -> None:
-                self.receivedData.append(data)
-
-        handler = TestNetHandler()
-        net.registerHandler(handler)
-
-        sender = Net(Events(), MAGIC)
-        await net.begin()
-        await sender.begin()
-
-        try:
-            testData = os.urandom(5000)
-            addr = (
-                "127.0.0.1",
-                net._protocolV4.transport.get_extra_info("sockname")[1],
-            )
-            assert sender.sendTo(testData, addr)
-            await asyncio.sleep(0.2)
-            assert handler.receivedData == [testData]
-        finally:
-            await sender.end()
-            await net.end()

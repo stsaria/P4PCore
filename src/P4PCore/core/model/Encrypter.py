@@ -102,14 +102,14 @@ class Encrypter:
             algorithm=SHA256(),
             length=32,
             salt=self._salt,
-            info=X25519_DERIVE_KEY_INFO
+            info=HYBRID_KEM_DERIVE_KEY_INFO
         ).derive(sharedSecret)
         self._chachaKey = ChaCha20Poly1305(
             HKDF(
                 algorithm=SHA256(),
                 length=32,
                 salt=self._salt,
-                info=X25519S_SHARED_SECRET_AND_AES_KEY_INFO
+                info=CHACHA20_POLY1305_KEY_INFO
             ).derive(self._sharedSecret)
         )
 

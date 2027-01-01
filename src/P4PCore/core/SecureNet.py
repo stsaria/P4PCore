@@ -18,6 +18,7 @@ from P4PCore.common.manager.WaitingResponses import WaitingResponses
 from P4PCore.common.model.WaitingResponse import WaitingResponse
 from P4PCore.common.model.WaitingResponseInfo import WaitingResponseInfo
 from P4PCore.core.Net import Net
+from P4PCore.core.FragmentNet import FragmentNet
 from P4PCore.common.util.BytesCoverter import *
 from P4PCore.core.protocol.Protocol import *
 from P4PCore.core.model.Encrypter import Encrypter, EncrypterOnFirstNode, EncrypterOnSecondNode
@@ -37,6 +38,7 @@ class SecureNet(NetHandler):
     def __init__(
         self,
         net:Net,
+        fragmentNet:FragmentNet,
         userNet:UserNet,
         signer:Signer,
         getLoggerFunc:Callable[[str], Logger],
@@ -48,6 +50,7 @@ class SecureNet(NetHandler):
         """
         Create a new secure network handler and register it with the user network.
         :param net: The underlying network instance to use for secure communication.
+        :param fragmentNet: The fragmented datagram network used to send packets.
         :param userNet: The user network registry used to register this secure handler.
         :param signer: The signer used to authenticate secure connections.
         :param getLoggerFunc: The function used to create the secure network logger.
@@ -58,6 +61,7 @@ class SecureNet(NetHandler):
         """
 
         self._net:Net = net
+        self._fragmentNet:FragmentNet = fragmentNet
         self._signer:Signer = signer
         self._logger:Logger = getLoggerFunc(__name__)
         self._waitingResponses:WaitingResponses = WaitingResponses()
@@ -141,7 +145,7 @@ class SecureNet(NetHandler):
             success = False
             i = 0
             while firstHelloAttempts is None or i < firstHelloAttempts:
-                if not self._net.sendTo(
+                if not self._fragmentNet.sendTo(
                     (
                         itob(PacketFlag.SECURE, SecurePacketElementSize.PACKET_FLAG)
                         +itob(ModeFlag.HELLO, SecurePacketElementSize.MODE_FLAG)
@@ -169,7 +173,7 @@ class SecureNet(NetHandler):
         encrypter.derive(recversHybridKEMCipherText)
 
         for _ in range(secondHelloVolume):
-            self._net.sendTo(
+            self._fragmentNet.sendTo(
                 (
                     itob(PacketFlag.SECURE, SecurePacketElementSize.PACKET_FLAG)
                     +itob(ModeFlag.SECOND_HELLO, SecurePacketElementSize.MODE_FLAG)
@@ -189,28 +193,37 @@ class SecureNet(NetHandler):
         DATA_IS_TOO_LARGE = a()
         NODE_HASNT_BEEN_CONNECTED = a()
         LOW_LEVEL_ERROR = a()
-    def sendToSecure(self, data:bytes, node:tuple[str, int] | NodeIdentify) -> SendToSecureResult:
+    def sendToSecure(
+        self,
+        data:bytes,
+        node:tuple[str, int] | NodeIdentify,
+        allowFragmentation:bool = True
+    ) -> SendToSecureResult:
         """
         Send encrypted data to the target node.
         :param data: The plaintext payload to encrypt and send.
         :param node: The destination addr or node identity.
+        :param allowFragmentation: Whether oversized packets may be sent via FragmentNet.
         :return: The status of the send operation.
         """
         addr = node.addr if isinstance(node, NodeIdentify) else node
         
-        if len(data) > MAX_DATA_SIZE_ON_ENCRYPTED_AES_EXCLUDING_MAGIC-len(self._magic):
-            return self.SendToSecureResult.DATA_IS_TOO_LARGE
-        elif not (encrypter := self._encrypters.get(addr)):
+        if not (encrypter := self._encrypters.get(addr)):
             return self.SendToSecureResult.NODE_HASNT_BEEN_CONNECTED
         
         seq, encryptedData = encrypter.encrypt(data)
-        
-        return self.SendToSecureResult.SUCCESS if self._net.sendTo(
+
+        packet = (
             self._mainDataPacketHeader
             +itob(seq, SecurePacketElementSize.SEQ)
-            +encryptedData,
-            addr
-        ) else self.SendToSecureResult.LOW_LEVEL_ERROR
+            +encryptedData
+        )
+        sender = (
+            self._fragmentNet.sendTo
+            if allowFragmentation and len(self._magic) + len(packet) > SOCKET_BUFFER
+            else self._net.sendTo
+        )
+        return self.SendToSecureResult.SUCCESS if sender(packet, addr) else self.SendToSecureResult.LOW_LEVEL_ERROR
 
     def bye(self, node:NodeIdentify | tuple[str, int]) -> bool:
         """
@@ -263,7 +276,7 @@ class SecureNet(NetHandler):
         recversHybridKEMCipherText = helloStorage.encrypter.derive(sendersHybridKEMPublicKeyB)
 
         for _ in range(startedEvent.helloVolume):
-            self._net.sendTo(
+            self._fragmentNet.sendTo(
                 (
                     itob(PacketFlag.SECURE, SecurePacketElementSize.PACKET_FLAG)
                     +itob(ModeFlag.RESP_HELLO, SecurePacketElementSize.MODE_FLAG)
@@ -341,6 +354,8 @@ class SecureNet(NetHandler):
             await handler.handle(data, addr)
     
     async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
+        if data.startswith(itob(PacketFlag.SECURE, SecurePacketElementSize.PACKET_FLAG)):
+            data = data[SecurePacketElementSize.PACKET_FLAG:]
         if len(data) < SecurePacketElementSize.MODE_FLAG:
             return
         modeFlag = data[:SecurePacketElementSize.MODE_FLAG]
