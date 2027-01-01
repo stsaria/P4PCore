@@ -1,14 +1,14 @@
 import hashlib
 
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.plugin.base.dht.protocol.Protocol import DHTConstants
 
 
-def idFromPublicKey(publicKey:HashableEd25519PublicKey) -> bytes:
+def idFromPublicKey(publicKey:HashableMLDSA65PublicKey) -> bytes:
     """
-    Derive a 32-byte DHT ID from an encoded Ed25519 public key.
+    Derive a 32-byte DHT ID from an MLDSA65 public key.
 
-    :param publicKeyBytes: The Ed25519 public key bytes.
+    :param publicKey: The MLDSA65 public key.
     :return: The 32-byte DHT ID.
     """
     return hashlib.sha256(publicKey.publicKeyBytes).digest()

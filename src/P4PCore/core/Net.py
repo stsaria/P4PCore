@@ -3,6 +3,7 @@ import asyncio
 from asyncio import DatagramTransport, DatagramProtocol, Task
 from collections import deque
 from collections.abc import Callable
+import os
 import warnings
 from socket import AF_INET, AF_INET6, IPPROTO_IPV6, IPV6_V6ONLY, SOCK_DGRAM
 import socket
@@ -13,6 +14,15 @@ from P4PCore.core.abstract.NetHandlerRegistry import NetHandlerRegistry
 from P4PCore.core.event.NetOccurredUnhandledExceptionEvent import NetOccurredUnhandledExceptionEvent
 from P4PCore.common.manager.Events import Events
 from P4PCore.core.protocol.Protocol import SOCKET_BUFFER
+from P4PCore.core.protocol.Protocol import (
+    DATAGRAM_FRAGMENT_HEADER_SIZE,
+    DATAGRAM_FRAGMENT_ID_SIZE,
+    DATAGRAM_FRAGMENT_INDEX_SIZE,
+    DATAGRAM_FRAGMENT_MARKER,
+    DATAGRAM_FRAGMENT_MARKER_SIZE,
+    DATAGRAM_FRAGMENT_TOTAL_SIZE,
+)
+from cachetools import TTLCache
 
 class _NetServerProtocol(DatagramProtocol):
     def __init__(self, net:Net, magic:bytes):
@@ -83,6 +93,10 @@ class Net(NetHandlerRegistry, HasLoop):
         self._packetInterceptor:Callable[[bytes, tuple[str, int]], bool] | None = None
         self._pendingDatagrams:deque[tuple[bytes, tuple[str, int], float]] = deque()
         self._dispatchTask:Task[None] | None = None
+        self._pendingFragments:TTLCache[
+            tuple[tuple[str, int], bytes],
+            tuple[int, dict[int, bytes]]
+        ] = TTLCache(maxsize=1000, ttl=30)
     @property
     def packetInterceptor(self) -> Callable[[bytes, tuple[str, int]], bool] | None:
         """Optional hook called for every received datagram before local
@@ -132,9 +146,33 @@ class Net(NetHandlerRegistry, HasLoop):
             return False
         elif not (t := p.transport):
             return False
-        elif len(self._magic)+len(data) > SOCKET_BUFFER:
+
+        if len(self._magic) + len(data) <= SOCKET_BUFFER:
+            t.sendto(self._magic + data, addr)
+            return True
+
+        fragmentPayloadSize = (
+            SOCKET_BUFFER
+            - len(self._magic)
+            - DATAGRAM_FRAGMENT_HEADER_SIZE
+        )
+        fragmentCount = (
+            len(data) + fragmentPayloadSize - 1
+        ) // fragmentPayloadSize
+        if fragmentCount > (1 << (DATAGRAM_FRAGMENT_TOTAL_SIZE * 8)) - 1:
             return False
-        t.sendto(self._magic+data, addr)
+
+        fragmentId = os.urandom(DATAGRAM_FRAGMENT_ID_SIZE)
+        totalB = fragmentCount.to_bytes(DATAGRAM_FRAGMENT_TOTAL_SIZE, "big")
+        for index, start in enumerate(range(0, len(data), fragmentPayloadSize)):
+            fragment = (
+                DATAGRAM_FRAGMENT_MARKER
+                + fragmentId
+                + index.to_bytes(DATAGRAM_FRAGMENT_INDEX_SIZE, "big")
+                + totalB
+                + data[start:start + fragmentPayloadSize]
+            )
+            t.sendto(self._magic + fragment, addr)
         return True
 
     def isRunning(self) -> bool:
@@ -163,6 +201,38 @@ class Net(NetHandlerRegistry, HasLoop):
         return sock
 
     def _onDatagram(self, data:bytes, addr:tuple[str, int], recvedTime:float) -> None:
+        if data.startswith(DATAGRAM_FRAGMENT_MARKER):
+            if len(data) < DATAGRAM_FRAGMENT_HEADER_SIZE:
+                return
+            markerEnd = DATAGRAM_FRAGMENT_MARKER_SIZE
+            fragmentIdEnd = markerEnd + DATAGRAM_FRAGMENT_ID_SIZE
+            indexEnd = fragmentIdEnd + DATAGRAM_FRAGMENT_INDEX_SIZE
+            totalEnd = indexEnd + DATAGRAM_FRAGMENT_TOTAL_SIZE
+
+            fragmentId = data[markerEnd:fragmentIdEnd]
+            index = int.from_bytes(data[fragmentIdEnd:indexEnd], "big")
+            total = int.from_bytes(data[indexEnd:totalEnd], "big")
+            fragmentData = data[totalEnd:]
+
+            if total == 0 or index >= total or not fragmentData:
+                return
+
+            key = (addr, fragmentId)
+            state = self._pendingFragments.get(key)
+            if state is None:
+                state = (total, {})
+                self._pendingFragments[key] = state
+            elif state[0] != total:
+                return
+
+            state[1][index] = fragmentData
+            if len(state[1]) != total:
+                return
+
+            reassembled = b"".join(state[1][i] for i in range(total))
+            del self._pendingFragments[key]
+            data = reassembled
+
         if self._packetInterceptor is not None and self._packetInterceptor(data, addr):
             return
         self._pendingDatagrams.append((data, addr, recvedTime))

@@ -34,7 +34,7 @@ class TestSecureNetFinishedToHelloOnRecverEvent:
             NodeIdentify(
                 ip=addr[0],
                 port=addr[1],
-                hashableEd25519PublicKey=runner.ed25519Signer.publicKey
+                publicKey=runner.signer.publicKey
             )
         ) == runner.secureNet.HelloResult.SUCCESS
 

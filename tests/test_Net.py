@@ -1,5 +1,6 @@
 import pytest
 import asyncio
+import os
 import socket
 
 from P4PCore.P4PRunner import P4PRunner
@@ -206,3 +207,34 @@ class TestNetHandlerCommunication:
         await asyncio.sleep(0.1)
         assert len(handler.receivedData) == 1
         assert handler.receivedData[0] == testData
+
+    @pytest.mark.asyncio
+    async def testFragmentedCommunication(self):
+        net = Net(Events(), MAGIC)
+
+        class TestNetHandler(NetHandler):
+            def __init__(self):
+                self.receivedData = []
+
+            async def handle(self, data: bytes, _: tuple[str, int]) -> None:
+                self.receivedData.append(data)
+
+        handler = TestNetHandler()
+        net.registerHandler(handler)
+
+        sender = Net(Events(), MAGIC)
+        await net.begin()
+        await sender.begin()
+
+        try:
+            testData = os.urandom(5000)
+            addr = (
+                "127.0.0.1",
+                net._protocolV4.transport.get_extra_info("sockname")[1],
+            )
+            assert sender.sendTo(testData, addr)
+            await asyncio.sleep(0.2)
+            assert handler.receivedData == [testData]
+        finally:
+            await sender.end()
+            await net.end()

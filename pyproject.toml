@@ -8,16 +8,16 @@ dynamic = ["version"]
 description = "P4PCore is library for secure p2p communication."
 readme = "README.md"
 dependencies = [
-    "cryptography>=50.0.2",
-    "cachetools>=7.2.1"
+    "cryptography>=48.0.0",
+    "cachetools>=8.0.0"
 ]
 license = { file = "LICENSE" }
 requires-python = ">=3.13"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
+    "pytest>=9.0.0",
+    "pytest-asyncio>=1.0.0,<2.0.0",
 ]
 
 [tool.setuptools.packages.find]

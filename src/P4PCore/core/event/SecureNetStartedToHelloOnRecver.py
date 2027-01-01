@@ -1,5 +1,5 @@
 from P4PCore.common.abstract.P4PEvent import P4PEvent
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 
 class SecureNetStartedToHelloOnRecver(P4PEvent):
     """
@@ -9,14 +9,14 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
     @staticmethod
     def isAsync() -> bool:
         return True
-    def __init__(self, addr:tuple[str, int], hashableEd25519PublicKey:HashableEd25519PublicKey):
+    def __init__(self, addr:tuple[str, int], publicKey:HashableMLDSA65PublicKey):
         """
         Initialize the event with the node address.
         :param addr: The node address starting the hello exchange.
-        :param hashableEd25519PublicKey: The Ed25519 public key of the node starting the hello exchange.
+        :param publicKey: The MLDSA65 public key of the node starting the hello exchange.
         """
         self._addr:tuple[str, int] = addr
-        self._hashableEd25519PublicKey:HashableEd25519PublicKey = hashableEd25519PublicKey
+        self._publicKey:HashableMLDSA65PublicKey = publicKey
         self._helloVolume:int = 5
         self._encryptSeqWindowSize:int = 2048
         self._timeoutSecOnHello:float = 5
@@ -28,11 +28,11 @@ class SecureNetStartedToHelloOnRecver(P4PEvent):
         """
         return self._addr
     @property
-    def hashableEd25519PublicKey(self) -> HashableEd25519PublicKey:
+    def publicKey(self) -> HashableMLDSA65PublicKey:
         """
-        The node's Ed25519 public key (Not approved by challenge).
+        The node's MLDSA65 public key (Not approved by challenge).
         """
-        return self._hashableEd25519PublicKey
+        return self._publicKey
     @property
     def helloVolume(self) -> int:
         """

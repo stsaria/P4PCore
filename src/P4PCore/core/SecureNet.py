@@ -9,8 +9,8 @@ from P4PCore.core.UserNet import UserNet
 from P4PCore.core.event.SecureNetFinishedToHelloOnRecverEvent import SecureNetFinishedToHelloOnRecverEvent, SecureNetFinishedToHelloOnRecverEventResult
 from P4PCore.core.event.SecureNetStartedToHelloOnRecver import SecureNetStartedToHelloOnRecver
 from P4PCore.common.manager.Events import Events
-from P4PCore.common.model.Ed25519Signer import Ed25519Signer
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.Signer import Signer
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.common.model.Response import Response
 from P4PCore.common.model.NodeIdentify import NodeIdentify
@@ -20,14 +20,15 @@ from P4PCore.common.model.WaitingResponseInfo import WaitingResponseInfo
 from P4PCore.core.Net import Net
 from P4PCore.common.util.BytesCoverter import *
 from P4PCore.core.protocol.Protocol import *
-from P4PCore.core.model.X25519AndAesEncrypter import X25519AndAesgcmEncrypter
+from P4PCore.core.model.Encrypter import Encrypter, EncrypterOnFirstNode, EncrypterOnSecondNode
 from P4PCore.common.util import BytesSplitter
 
 @dataclass
 class _HelloStorage:
-    otherPartyEd25519PublicKey:HashableEd25519PublicKey | None = None
+    otherPartyPublicKey:HashableMLDSA65PublicKey | None = None
+    otherPartyHybridKEMPublicKeyBytes:bytes | None = None
     myChallengeToken:bytes | None = None
-    encrypter:X25519AndAesgcmEncrypter | None = None
+    encrypter:EncrypterOnFirstNode | EncrypterOnSecondNode | None = None
 
 class SecureNet(NetHandler):
     """
@@ -37,7 +38,7 @@ class SecureNet(NetHandler):
         self,
         net:Net,
         userNet:UserNet,
-        ed25519Signer:Ed25519Signer,
+        signer:Signer,
         getLoggerFunc:Callable[[str], Logger],
         events:Events,
         magic:bytes,
@@ -48,7 +49,7 @@ class SecureNet(NetHandler):
         Create a new secure network handler and register it with the user network.
         :param net: The underlying network instance to use for secure communication.
         :param userNet: The user network registry used to register this secure handler.
-        :param ed25519Signer: The signer used to authenticate secure connections.
+        :param signer: The signer used to authenticate secure connections.
         :param getLoggerFunc: The function used to create the secure network logger.
         :param events: The event manager used for secure network event notifications.
         :param magic: A byte string representing the packet flag.
@@ -57,10 +58,10 @@ class SecureNet(NetHandler):
         """
 
         self._net:Net = net
-        self._ed25519Signer:Ed25519Signer = ed25519Signer
+        self._signer:Signer = signer
         self._logger:Logger = getLoggerFunc(__name__)
         self._waitingResponses:WaitingResponses = WaitingResponses()
-        self._encrypters:dict[tuple[str, int], X25519AndAesgcmEncrypter] = {}
+        self._encrypters:dict[tuple[str, int], Encrypter] = {}
         self._handlers:set[NetHandler] = set()
 
         self._events:Events = events
@@ -76,7 +77,7 @@ class SecureNet(NetHandler):
             raise ValueError("helloingsTimeoutSeconds > 0")
         self._helloings:TTLCache[tuple[str, int], _HelloStorage | None] = TTLCache(maxsize=helloingsMaxSize, ttl=helloingsTimeoutSeconds)
 
-        self._confirmedAddrsToEd25519PublicKeys:dict[tuple[str, int], HashableEd25519PublicKey] = {}
+        self._confirmedAddrsToMLDSA65PublicKeys:dict[tuple[str, int], HashableMLDSA65PublicKey] = {}
 
         if not userNet.registerHandler(itob(PacketFlag.SECURE, PacketElementSize.PACKET_FLAG), self):
             raise Exception("Cannot register for NetHandler. May be another handler registered for the same flag.")
@@ -93,8 +94,8 @@ class SecureNet(NetHandler):
         return True
 
     @property
-    def confirmedAddrsToEd25519PublicKeys(self) -> dict[tuple[str, int], HashableEd25519PublicKey]:
-        return self._confirmedAddrsToEd25519PublicKeys.copy()
+    def confirmedAddrsToPublicKeys(self) -> dict[tuple[str, int], HashableMLDSA65PublicKey]:
+        return self._confirmedAddrsToMLDSA65PublicKeys.copy()
 
     class HelloResult(IntEnum):
         SUCCESS = a()
@@ -122,7 +123,7 @@ class SecureNet(NetHandler):
             raise ValueError("encryptionSeqWindowSize > 0")
 
         if nodeIdentify.addr in self._encrypters:
-            if self._confirmedAddrsToEd25519PublicKeys.get(nodeIdentify.addr) == nodeIdentify.hashableEd25519PublicKey:
+            if self._confirmedAddrsToMLDSA65PublicKeys.get(nodeIdentify.addr) == nodeIdentify.publicKey:
                 return self.HelloResult.ALREADY_CONNECTED
             else:
                 return self.HelloResult.ALREADY_CONNECTED_BUT_DIFFERENT_PUBLIC_KEY
@@ -130,14 +131,11 @@ class SecureNet(NetHandler):
             return self.HelloResult.OTHER_FUNC_IS_ALREADY_TRYING_TO_CONNECT
         self._helloings[nodeIdentify.addr] = _HelloStorage()
         
-        encrypter = X25519AndAesgcmEncrypter(
-            True,
-            encryptionSeqWindowSize,
-        )
+        encrypter = EncrypterOnFirstNode(encryptionSeqWindowSize)
         with self._waitingResponses.open(
-            WaitingResponse[tuple[HashableEd25519PublicKey, bytes], tuple[bytes, bytes, bytes]](
+            WaitingResponse[tuple[HashableMLDSA65PublicKey, bytes], tuple[bytes, bytes, bytes]](
                 WaitingResponseInfo(nodeIdentify.addr),
-                otherInfo=(nodeIdentify.hashableEd25519PublicKey, (nextChallengeToken := os.urandom(ANY_UNIQUE_RANDOM_BYTES_SIZE)))
+                otherInfo=(nodeIdentify.publicKey, (nextChallengeToken := os.urandom(ANY_UNIQUE_RANDOM_BYTES_SIZE)))
             )
         ) as c:
             success = False
@@ -149,8 +147,8 @@ class SecureNet(NetHandler):
                         +itob(ModeFlag.HELLO, SecurePacketElementSize.MODE_FLAG)
                         +c.waitingResponse.waitingResponseInfo.identify
                         +nextChallengeToken
-                        +self._ed25519Signer.publicKey.publicKeyBytes
-                        +encrypter.myX25519PublicKeyBytes
+                        +self._signer.publicKey.publicKeyBytes
+                        +encrypter.myHybridKEMPublicKeyBytes
                     ),
                     nodeIdentify.addr
                 ):
@@ -166,22 +164,21 @@ class SecureNet(NetHandler):
             self._helloings.pop(nodeIdentify.addr, None)
             return self.HelloResult.FAILED_FIRST_HELLO
         
-        nextChallengeToken, recversX25519PubKeyB, aesSalt = r.value
+        nextChallengeToken, recversHybridKEMCipherText, aesSalt = r.value
         encrypter.salt = aesSalt
+        encrypter.derive(recversHybridKEMCipherText)
 
         for _ in range(secondHelloVolume):
             self._net.sendTo(
                 (
                     itob(PacketFlag.SECURE, SecurePacketElementSize.PACKET_FLAG)
                     +itob(ModeFlag.SECOND_HELLO, SecurePacketElementSize.MODE_FLAG)
-                    +await self._ed25519Signer.sign(nextChallengeToken+encrypter.myX25519PublicKeyBytes)
+                    +await self._signer.sign(nextChallengeToken+encrypter.myHybridKEMPublicKeyBytes)
                 ),
                 nodeIdentify.addr
             )
 
-        encrypter.otherPartyX25519PublicKeyBytes = recversX25519PubKeyB
-        encrypter.derive()
-        self._confirmedAddrsToEd25519PublicKeys[nodeIdentify.addr] = nodeIdentify.hashableEd25519PublicKey
+        self._confirmedAddrsToMLDSA65PublicKeys[nodeIdentify.addr] = nodeIdentify.publicKey
         self._encrypters[nodeIdentify.addr] = encrypter
         self._helloings.pop(nodeIdentify.addr)
 
@@ -223,7 +220,7 @@ class SecureNet(NetHandler):
         """
         addr = node.addr if isinstance(node, NodeIdentify) else node
         removed = self._encrypters.pop(addr, None)
-        self._confirmedAddrsToEd25519PublicKeys.pop(addr, None)
+        self._confirmedAddrsToMLDSA65PublicKeys.pop(addr, None)
         return removed is not None
 
     async def _recvHello(self, data:bytes, addr:tuple[str, int]) -> None:
@@ -235,19 +232,19 @@ class SecureNet(NetHandler):
             self._helloings.pop(addr)
             return
         
-        sendersResponseIdentify, sendersChallengeToken, sendersEd25519PubKeyB, sendersX25519PubKeyB = BytesSplitter.split(
+        sendersResponseIdentify, sendersChallengeToken, sendersPublicKeyB, sendersHybridKEMPublicKeyB = BytesSplitter.split(
             data,
             SecurePacketElementSize.RESPONSE_IDENTIFY,
             ANY_UNIQUE_RANDOM_BYTES_SIZE,
-            SecurePacketElementSize.ED25519_PUBLIC_KEY,
-            SecurePacketElementSize.X25519_PUBLIC_KEY
+            SecurePacketElementSize.ML_DSA_65_PUBLIC_KEY,
+            SecurePacketElementSize.HYBRID_KEM_PUBLIC_KEY
         )
         try:
-            sendersPubKey = HashableEd25519PublicKey(sendersEd25519PubKeyB)
+            sendersPubKey = HashableMLDSA65PublicKey(sendersPublicKeyB)
         except Exception:
             return
         
-        if (pK := self._confirmedAddrsToEd25519PublicKeys.get(addr)) and pK == sendersPubKey:
+        if (pK := self._confirmedAddrsToMLDSA65PublicKeys.get(addr)) and pK == sendersPubKey:
             return
         await self._events.triggerEvent(
             startedEvent := SecureNetStartedToHelloOnRecver(addr, sendersPubKey)
@@ -256,10 +253,14 @@ class SecureNet(NetHandler):
             self._helloings.pop(addr)
             return
 
-        helloStorage.otherPartyEd25519PublicKey = sendersPubKey
+        helloStorage.otherPartyPublicKey = sendersPubKey
+        helloStorage.otherPartyHybridKEMPublicKeyBytes = sendersHybridKEMPublicKeyB
         helloStorage.myChallengeToken = os.urandom(ANY_UNIQUE_RANDOM_BYTES_SIZE)
-        helloStorage.encrypter = X25519AndAesgcmEncrypter(False, startedEvent.encryptSeqWindowSize)
-        helloStorage.encrypter.otherPartyX25519PublicKeyBytes = sendersX25519PubKeyB
+        helloStorage.encrypter = EncrypterOnSecondNode(
+            os.urandom(SecurePacketElementSize.ENCRYPTION_SALT),
+            startedEvent.encryptSeqWindowSize
+        )
+        recversHybridKEMCipherText = helloStorage.encrypter.derive(sendersHybridKEMPublicKeyB)
 
         for _ in range(startedEvent.helloVolume):
             self._net.sendTo(
@@ -270,33 +271,36 @@ class SecureNet(NetHandler):
                     +(
                         signEndPart := 
                             helloStorage.myChallengeToken
-                            +helloStorage.encrypter.myX25519PublicKeyBytes
+                            +recversHybridKEMCipherText
                             +helloStorage.encrypter.salt
                     )
-                    +await self._ed25519Signer.sign(sendersChallengeToken+signEndPart)
+                    +await self._signer.sign(sendersChallengeToken+signEndPart)
                 ),
                 addr
             )
 
     async def _recvRespHello(self, data:bytes, addr:tuple[str, int]) -> None:
         # for senders
-        myResponseIdentify, nextChallengeToken, recversX25519PubKeyB, aesSalt, recversSigned = BytesSplitter.split(
+        myResponseIdentify, nextChallengeToken, recversHybridKEMCipherText, aesSalt, recversSigned = BytesSplitter.split(
             data, 
             ANY_UNIQUE_RANDOM_BYTES_SIZE,
             ANY_UNIQUE_RANDOM_BYTES_SIZE,
-            SecurePacketElementSize.X25519_PUBLIC_KEY,
-            SecurePacketElementSize.AES_SALT,
-            SecurePacketElementSize.ED25519_SIGN
+            SecurePacketElementSize.HYBRID_KEM_CIPHERTEXT,
+            SecurePacketElementSize.ENCRYPTION_SALT,
+            SecurePacketElementSize.ML_DSA_65_SIGN
         )
-        wR:WaitingResponse[tuple[HashableEd25519PublicKey, bytes], tuple[bytes, bytes, bytes]] = self._waitingResponses.get(
+        wR:WaitingResponse[tuple[HashableMLDSA65PublicKey, bytes], tuple[bytes, bytes, bytes]] = self._waitingResponses.get(
             (addr, myResponseIdentify)
         )
         if not wR:
             return
-        recversEd25519PubKey, previousChallengeToken = wR.otherInfo
-        if not await recversEd25519PubKey.verify(recversSigned, previousChallengeToken+nextChallengeToken+recversX25519PubKeyB+aesSalt):
+        recversPublicKey, previousChallengeToken = wR.otherInfo
+        if not await recversPublicKey.verify(
+            recversSigned,
+            previousChallengeToken+nextChallengeToken+recversHybridKEMCipherText+aesSalt,
+        ):
             return
-        wR.setResponse(Response((nextChallengeToken, recversX25519PubKeyB, aesSalt)))
+        wR.setResponse(Response((nextChallengeToken, recversHybridKEMCipherText, aesSalt)))
 
     async def _recvSecondHello(self, data:bytes, addr:tuple[str, int]) -> None:
         # for recvers
@@ -305,17 +309,19 @@ class SecureNet(NetHandler):
         if not (helloing := self._helloings.get(addr)):
             return
         elif not (
-            helloing.otherPartyEd25519PublicKey and
+            helloing.otherPartyPublicKey and
+            helloing.otherPartyHybridKEMPublicKeyBytes and
             helloing.myChallengeToken and
-            helloing.encrypter and
-            helloing.encrypter.otherPartyX25519PublicKeyBytes
+            helloing.encrypter
         ):
             return
-        elif not await helloing.otherPartyEd25519PublicKey.verify(sendersSigned, helloing.myChallengeToken+helloing.encrypter.otherPartyX25519PublicKeyBytes):
-                return
+        if not await helloing.otherPartyPublicKey.verify(
+            sendersSigned,
+            helloing.myChallengeToken+helloing.otherPartyHybridKEMPublicKeyBytes,
+        ):
+            return
 
-        helloing.encrypter.derive()
-        self._confirmedAddrsToEd25519PublicKeys[addr] = helloing.otherPartyEd25519PublicKey
+        self._confirmedAddrsToMLDSA65PublicKeys[addr] = helloing.otherPartyPublicKey
         self._encrypters[addr] = helloing.encrypter
         self._helloings.pop(addr, None)
 

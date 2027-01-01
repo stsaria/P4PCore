@@ -1,24 +1,23 @@
 from dataclasses import dataclass
-
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 
 @dataclass(frozen=True, kw_only=True)
 class NodeIdentify:
     """
-    Identify a node by address and Ed25519 public key.
+    Identify a node by address and MLDSA65 public key.
     """
     ip:str
     port:int
-    hashableEd25519PublicKey:HashableEd25519PublicKey
+    publicKey:HashableMLDSA65PublicKey
     def __hash__(self) -> int:
-        return hash((self.ip, self.port, self.hashableEd25519PublicKey.publicKeyBytes))
+        return hash((self.ip, self.port, self.publicKey.publicKeyBytes))
     def __eq__(self, obj:"NodeIdentify") -> bool:
         if not isinstance(obj, NodeIdentify):
             return NotImplemented
         return (
             self.ip == obj.ip and
             self.port == obj.port and
-            self.hashableEd25519PublicKey.publicKeyBytes == obj.hashableEd25519PublicKey.publicKeyBytes
+            self.publicKey.publicKeyBytes == obj.publicKey.publicKeyBytes
         )
     @property
     def addr(self) -> tuple[str, int]:

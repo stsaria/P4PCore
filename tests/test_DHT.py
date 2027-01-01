@@ -4,7 +4,7 @@ import uuid
 import pytest
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.common.model.Ed25519Signer import Ed25519Signer
+from P4PCore.common.model.Signer import Signer
 from P4PCore.plugin.base.dht.DHT import DHT
 from P4PCore.plugin.base.dht.util.DHTConverter import (
     bucketIndex,
@@ -18,7 +18,7 @@ TEST_UUID = uuid.UUID("12345678-1234-5678-1234-567812345678")
 
 class TestDHT:
     def testDHTConverters(self):
-        publicKey = Ed25519Signer().publicKey
+        publicKey = Signer().publicKey
         nodeID = idFromPublicKey(publicKey)
 
         assert len(nodeID) == 32

@@ -19,7 +19,7 @@ from P4PCore.plugin.base.dht.util.DHTConverter import (
     idFromPublicKey,
     xorDistance,
 )
-from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import (
+from P4PCore.plugin.append.nodeDht.util.NodeIdentifyConverter import (
     bytesToNodeIdentify,
     nodeIdentifyToBytes,
 )
@@ -86,7 +86,7 @@ class DHT(NetHandler, HasLoop):
         self._maxValueBytes = maxValueBytes
         self._bootstrapAddrs = set(bootstrapAddrs or ())
 
-        self._localId = idFromPublicKey(runner.ed25519Signer.publicKey)
+        self._localId = idFromPublicKey(runner.signer.publicKey)
         self._routingTable: dict[int, list[NodeIdentify]] = {}
         self._storage: dict[bytes, tuple[bytes, float]] = {}
         self._pending: dict[bytes, Future] = {}
@@ -119,7 +119,7 @@ class DHT(NetHandler, HasLoop):
         """
         if not (contact.ip and contact.port):
             return False
-        if contact.hashableEd25519PublicKey.publicKeyBytes == self._runner.ed25519Signer.publicKey.publicKeyBytes:
+        if contact.publicKey.publicKeyBytes == self._runner.signer.publicKey.publicKeyBytes:
             return False
 
         previous = {
@@ -154,13 +154,13 @@ class DHT(NetHandler, HasLoop):
         :param contact: The contact to find the bucket for.
         :return: The bucket index (0-255) or 0 if the contact is the local peer.
         """
-        contactId = idFromPublicKey(contact.hashableEd25519PublicKey)
+        contactId = idFromPublicKey(contact.publicKey)
         return bucketIndex(contactId, self._localId)
 
     def _touchContact(self, contact:NodeIdentify) -> None:
         if not (contact.ip and contact.port):
             return
-        if contact.hashableEd25519PublicKey.publicKeyBytes == self._runner.ed25519Signer.publicKey.publicKeyBytes:
+        if contact.publicKey.publicKeyBytes == self._runner.signer.publicKey.publicKeyBytes:
             return
 
         bucketIndex = self._bucketIndex(contact)
@@ -182,7 +182,7 @@ class DHT(NetHandler, HasLoop):
         return NodeIdentify(
             ip="",
             port=localPort,
-            hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+            publicKey=self._runner.signer.publicKey,
         )
 
     def _send(self, payload:bytes, addr:tuple[str, int]) -> bool:
@@ -211,7 +211,7 @@ class DHT(NetHandler, HasLoop):
             contact = NodeIdentify(
                 ip=addr[0],
                 port=addr[1],
-                hashableEd25519PublicKey=contact.hashableEd25519PublicKey,
+                publicKey=contact.publicKey,
             )
         return contact
 
@@ -230,7 +230,7 @@ class DHT(NetHandler, HasLoop):
             NodeIdentify(
                 ip="",
                 port=_UNASSIGNED_LOCAL_PORT,
-                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                publicKey=self._runner.signer.publicKey,
             )
         ))
 
@@ -384,7 +384,7 @@ class DHT(NetHandler, HasLoop):
             NodeIdentify(
                 ip="",
                 port=_UNASSIGNED_LOCAL_PORT,
-                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                publicKey=self._runner.signer.publicKey,
             )
         ))
         contacts: list[NodeIdentify] = []
@@ -412,7 +412,7 @@ class DHT(NetHandler, HasLoop):
             allContacts.values(),
             key=lambda contact: xorDistance(
                 target,
-                idFromPublicKey(contact.hashableEd25519PublicKey),
+                idFromPublicKey(contact.publicKey),
             ),
         )[:self._bucketSize]
 
@@ -461,7 +461,7 @@ class DHT(NetHandler, HasLoop):
             NodeIdentify(
                 ip=ip,
                 port=port,
-                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                publicKey=self._runner.signer.publicKey,
             )
             for ip, port in self._bootstrapAddrs
         ]
@@ -487,7 +487,7 @@ class DHT(NetHandler, HasLoop):
                     NodeIdentify(
                         ip=ip,
                         port=port,
-                        hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                        publicKey=self._runner.signer.publicKey,
                     )
                     for ip, port in self._bootstrapAddrs
                 ]
@@ -505,7 +505,7 @@ class DHT(NetHandler, HasLoop):
             available.sort(
                 key=lambda contact: xorDistance(
                     target,
-                    idFromPublicKey(contact.hashableEd25519PublicKey),
+                    idFromPublicKey(contact.publicKey),
                 )
             )
             batch = available[:self._alpha]
@@ -516,7 +516,7 @@ class DHT(NetHandler, HasLoop):
                 (
                     xorDistance(
                         target,
-                        idFromPublicKey(contact.hashableEd25519PublicKey),
+                        idFromPublicKey(contact.publicKey),
                     )
                     for contact in candidates.values()
                 ),
@@ -541,7 +541,7 @@ class DHT(NetHandler, HasLoop):
                 (
                     xorDistance(
                         target,
-                        idFromPublicKey(contact.hashableEd25519PublicKey),
+                        idFromPublicKey(contact.publicKey),
                     )
                     for contact in candidates.values()
                 ),
@@ -560,7 +560,7 @@ class DHT(NetHandler, HasLoop):
             candidates.values(),
             key=lambda contact: xorDistance(
                 target,
-                idFromPublicKey(contact.hashableEd25519PublicKey),
+                idFromPublicKey(contact.publicKey),
             ),
         )
         return result[:self._bucketSize]
@@ -581,7 +581,7 @@ class DHT(NetHandler, HasLoop):
             (ip, port): NodeIdentify(
                 ip=ip,
                 port=port,
-                hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                publicKey=self._runner.signer.publicKey,
             )
             for ip, port in self._bootstrapAddrs
         })
@@ -595,7 +595,7 @@ class DHT(NetHandler, HasLoop):
                 ),
                 key=lambda contact: xorDistance(
                     key,
-                    idFromPublicKey(contact.hashableEd25519PublicKey),
+                    idFromPublicKey(contact.publicKey),
                 ),
             )[:self._alpha]
             if not batch:
@@ -645,7 +645,7 @@ class DHT(NetHandler, HasLoop):
                 NodeIdentify(
                     ip=ip,
                     port=port,
-                    hashableEd25519PublicKey=self._runner.ed25519Signer.publicKey,
+                    publicKey=self._runner.signer.publicKey,
                 )
                 for ip, port in self._bootstrapAddrs
             ]

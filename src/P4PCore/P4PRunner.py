@@ -7,7 +7,7 @@ from P4PCore.core.PingPongNet import PingPongNet
 from P4PCore.core.SecureNet import SecureNet
 from P4PCore.core.UserNet import UserNet
 from P4PCore.common.manager.Events import Events
-from P4PCore.common.model.Ed25519Signer import Ed25519Signer
+from P4PCore.common.model.Signer import Signer
 from P4PCore.core.protocol.Protocol import PacketElementSize, PacketFlag
 from P4PCore.common.util.BytesCoverter import itob
 
@@ -20,7 +20,7 @@ class P4PRunner(HasLoop):
     """
     def __init__(
         self,
-        ed25519Signer:Ed25519Signer | None = None,
+        signer:Signer | None = None,
         loggerHandlers:list[Handler] | None = None,
         magic:bytes=b"P4P6",
         netV4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
@@ -36,7 +36,7 @@ class P4PRunner(HasLoop):
     ) -> "P4PRunner":
         """
         Create a new instance of P4PRunner.
-        :param ed25519Signer: An optional Ed25519Signer instance. If not provided, a new instance will be created.
+        :param signer: An optional signer instance. If not provided, a new instance will be created.
         :param loggerHandlers: The logging handlers to assign to loggers created by this runner.
         :param magic: A byte string representing the packet flag. Default is b"P4P6".
         :param netV4ListeningAddr: The IPv4 address for listening packets at Net.
@@ -53,7 +53,7 @@ class P4PRunner(HasLoop):
         :return: An instance of P4PRunner.
         """
 
-        self._ed25519Signer:Ed25519Signer = ed25519Signer or Ed25519Signer()
+        self._signer:Signer = signer or Signer()
         self._magic:bytes = magic
 
         self._events:Events = Events()
@@ -71,7 +71,7 @@ class P4PRunner(HasLoop):
         self._secureNet:SecureNet = SecureNet(
             self._net,
             self._baseUserNet,
-            self._ed25519Signer,
+            self._signer,
             self.getLogger,
             self._events,
             self._magic,
@@ -103,11 +103,11 @@ class P4PRunner(HasLoop):
         """
         return self._events
     @property
-    def ed25519Signer(self) -> Ed25519Signer:
+    def signer(self) -> Signer:
         """
         Settings for P4P in this instance and its subordinates instances.
         """
-        return self._ed25519Signer
+        return self._signer
     @property
     def net(self) -> Net:
         """

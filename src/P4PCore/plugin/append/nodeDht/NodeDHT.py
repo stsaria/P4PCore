@@ -5,7 +5,7 @@ import uuid
 from uuid import UUID
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.plugin.base.dht.DHT import DHT
 from P4PCore.plugin.base.dht.protocol.Protocol import DHTConstants
@@ -115,7 +115,7 @@ class NodeDHT:
 
     async def findNodeDirectly(
         self,
-        targetPublicKey:HashableEd25519PublicKey,
+        targetPublicKey:HashableMLDSA65PublicKey,
         retryIntervalSeconds:float = _DEFAULT_NODE_LOOKUP_RETRY_INTERVAL_SECONDS,
     ) -> NodeIdentify:
         """
@@ -139,7 +139,7 @@ class NodeDHT:
                 (
                     node for node in candidates
                     if idFromPublicKey(
-                        node.hashableEd25519PublicKey
+                        node.publicKey
                     ) == targetId
                 ),
                 None,

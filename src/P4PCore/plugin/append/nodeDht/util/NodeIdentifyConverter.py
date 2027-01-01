@@ -1,11 +1,11 @@
 import socket
 from socket import AF_INET6, AF_INET
 
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.util.BytesCoverter import *
 from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.common.util import BytesSplitter
-from P4PCore.plugin.append.nodeGossiper.protocol.Protocol import NodeGossiperPacketElementSize
+from P4PCore.plugin.append.nodeDht.protocol.Protocol import NodeDHTPacketElementSize
 
 def nodeIdentifyToBytes(nodeIdentify:NodeIdentify) -> bytes:
     """
@@ -22,18 +22,18 @@ def nodeIdentifyToBytes(nodeIdentify:NodeIdentify) -> bytes:
         # sender's info
         return (
             b"\x00" * (
-                NodeGossiperPacketElementSize.IP_ADDR_FAMILY
-                + NodeGossiperPacketElementSize.IP
-                + NodeGossiperPacketElementSize.PORT
+                NodeDHTPacketElementSize.IP_ADDR_FAMILY
+                + NodeDHTPacketElementSize.IP
+                + NodeDHTPacketElementSize.PORT
             )
-            + nodeIdentify.hashableEd25519PublicKey.publicKeyBytes
+            + nodeIdentify.publicKey.publicKeyBytes
         )
 
     addrFamilyB = itob(
         addrFamily := (
             AF_INET6 if ":" in (ip := nodeIdentify.ip) else AF_INET
         ),
-        NodeGossiperPacketElementSize.IP_ADDR_FAMILY
+        NodeDHTPacketElementSize.IP_ADDR_FAMILY
     )
 
     ipB = socket.inet_pton(addrFamily, ip)
@@ -41,9 +41,9 @@ def nodeIdentifyToBytes(nodeIdentify:NodeIdentify) -> bytes:
     return (
         addrFamilyB
         + ipB
-        + b"\x00" * (NodeGossiperPacketElementSize.IP - len(ipB))
-        + itob(nodeIdentify.port, NodeGossiperPacketElementSize.PORT)
-        + nodeIdentify.hashableEd25519PublicKey.publicKeyBytes
+        + b"\x00" * (NodeDHTPacketElementSize.IP - len(ipB))
+        + itob(nodeIdentify.port, NodeDHTPacketElementSize.PORT)
+        + nodeIdentify.publicKey.publicKeyBytes
     )
 
 
@@ -60,10 +60,10 @@ def bytesToNodeIdentify(nodeIdentifyB:bytes) -> NodeIdentify | None:
 
     addrFamilyB, ipB, portB, pubKeyB = BytesSplitter.split(
         nodeIdentifyB,
-        NodeGossiperPacketElementSize.IP_ADDR_FAMILY,
-        NodeGossiperPacketElementSize.IP,
-        NodeGossiperPacketElementSize.PORT,
-        NodeGossiperPacketElementSize.ED25519_PUBLIC_KEY
+        NodeDHTPacketElementSize.IP_ADDR_FAMILY,
+        NodeDHTPacketElementSize.IP,
+        NodeDHTPacketElementSize.PORT,
+        NodeDHTPacketElementSize.ML_DSA_65_PUBLIC_KEY
     )
 
     if not int.from_bytes(addrFamilyB) + int.from_bytes(ipB) + int.from_bytes(portB):
@@ -71,24 +71,24 @@ def bytesToNodeIdentify(nodeIdentifyB:bytes) -> NodeIdentify | None:
         return NodeIdentify(
             ip="",
             port=0,
-            hashableEd25519PublicKey=HashableEd25519PublicKey(pubKeyB)
+            publicKey=HashableMLDSA65PublicKey(pubKeyB)
         )
 
     addrFamilly = btoi(addrFamilyB)
 
     if addrFamilly == AF_INET:
-        ipSize = NodeGossiperPacketElementSize.IPV4
+        ipSize = NodeDHTPacketElementSize.IPV4
     elif addrFamilly == AF_INET6:
-        ipSize = NodeGossiperPacketElementSize.IPV6
+        ipSize = NodeDHTPacketElementSize.IPV6
     else:
         return
 
     ip = socket.inet_ntop(addrFamilly, ipB[:ipSize])
     port = btoi(portB)
-    pubKey = HashableEd25519PublicKey(pubKeyB)
+    pubKey = HashableMLDSA65PublicKey(pubKeyB)
 
     return NodeIdentify(
         ip=ip,
         port=port,
-        hashableEd25519PublicKey=pubKey
+        publicKey=pubKey
     )

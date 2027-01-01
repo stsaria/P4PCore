@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.common.model.Ed25519Signer import Ed25519Signer
+from P4PCore.common.model.Signer import Signer
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
 from P4PCore.plugin.base.dht.util.DHTConverter import idFromPublicKey
@@ -36,17 +36,17 @@ class TestNodeDHT:
 
         task = None
         try:
-            targetPublicKey = targetRunner.ed25519Signer.publicKey
+            targetPublicKey = targetRunner.signer.publicKey
             targetNodeId = idFromPublicKey(targetPublicKey)
 
             await targetDht.bootstrap()
 
             assert any(
-                node.hashableEd25519PublicKey == targetPublicKey
+                node.publicKey == targetPublicKey
                 for node in seedDht.findClosestNodes(targetNodeId)
             )
             assert not any(
-                node.hashableEd25519PublicKey == targetPublicKey
+                node.publicKey == targetPublicKey
                 for node in lookupDht.findClosestNodes(targetNodeId)
             )
 
@@ -58,7 +58,7 @@ class TestNodeDHT:
             )
             foundNode = await asyncio.wait_for(task, timeout=2)
 
-            assert foundNode.hashableEd25519PublicKey == targetPublicKey
+            assert foundNode.publicKey == targetPublicKey
             assert foundNode.addr == ("127.0.0.1", targetPort)
         finally:
             if task is not None and not task.done():
@@ -75,11 +75,11 @@ class TestNodeDHT:
     async def testFindNodeDirectlyRetriesUntilTargetIsFound(self, monkeypatch):
         runner = P4PRunner()
         dht = NodeDHT(runner)
-        targetPublicKey = Ed25519Signer().publicKey
+        targetPublicKey = Signer().publicKey
         targetNode = NodeIdentify(
             ip="127.0.0.1",
             port=12345,
-            hashableEd25519PublicKey=targetPublicKey,
+            publicKey=targetPublicKey,
         )
         lookupCount = 0
 
@@ -118,7 +118,7 @@ class TestNodeDHT:
         try:
             task = asyncio.create_task(
                 dht.findNodeDirectly(
-                    Ed25519Signer().publicKey,
+                    Signer().publicKey,
                     retryIntervalSeconds=10,
                 )
             )
@@ -138,7 +138,7 @@ class TestNodeDHT:
         try:
             with pytest.raises(ValueError, match="retryIntervalSeconds > 0"):
                 await dht.findNodeDirectly(
-                    Ed25519Signer().publicKey,
+                    Signer().publicKey,
                     retryIntervalSeconds=0,
                 )
         finally:

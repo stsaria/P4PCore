@@ -36,12 +36,12 @@ class TestSecureNetCommunication:
             NodeIdentify(
                 ip="127.0.0.1",
                 port=runner.net._protocolV4.transport.get_extra_info("sockname")[1],
-                hashableEd25519PublicKey=runner.ed25519Signer.publicKey
+                publicKey=runner.signer.publicKey
             )
         ) == runner2.secureNet.HelloResult.SUCCESS
         await asyncio.sleep(0.1)
-        assert secureNet.confirmedAddrsToEd25519PublicKeys
-        assert secureNet2.confirmedAddrsToEd25519PublicKeys
+        assert secureNet.confirmedAddrsToPublicKeys
+        assert secureNet2.confirmedAddrsToPublicKeys
     @pytest.mark.asyncio
     async def testSecureUserNetCommunication(self):
         runner = P4PRunner()
@@ -64,14 +64,14 @@ class TestSecureNetCommunication:
         netNI = NodeIdentify(
             ip="127.0.0.1",
             port=runner.net._protocolV4.transport.get_extra_info("sockname")[1],
-            hashableEd25519PublicKey=runner.ed25519Signer.publicKey
+            publicKey=runner.signer.publicKey
         )
         assert await secureNet2.hello(netNI) == secureNet2.HelloResult.SUCCESS
 
         await asyncio.sleep(0.1)
 
-        assert runner.secureNet.confirmedAddrsToEd25519PublicKeys
-        assert secureNet2.confirmedAddrsToEd25519PublicKeys
+        assert runner.secureNet.confirmedAddrsToPublicKeys
+        assert secureNet2.confirmedAddrsToPublicKeys
         
         data = b"Hello, SecureNet!"
         assert secureNet2.sendToSecure(data, netNI) == secureNet2.SendToSecureResult.SUCCESS
