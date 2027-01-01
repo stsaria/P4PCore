@@ -7,6 +7,8 @@ from cryptography.exceptions import InvalidTag
 from P4PCore.core.protocol.Protocol import *
 from P4PCore.core.model.HybridKEM import HybridKEM
 
+_CHACHA20_POLY1305_NONCE_SIZE = 12
+
 class EncrypterOverflowException(OverflowError):
     """
     Raised when a sequence number exceeds the configured limit.
@@ -76,10 +78,10 @@ class Encrypter:
         self._encryptSeqWindowMask:int = (1 << encryptSeqWindowSize) - 1
         self._encryptNoncePrefix:bytes = bytes(
             (0x01 if amIFirstNodeToHello else 0x00,)
-        ) + b"\x00" * (CHACHA20_POLY1305_NONCE_SIZE - PacketElementSize.SEQ - 1)
+        ) + b"\x00" * (_CHACHA20_POLY1305_NONCE_SIZE - PacketElementSize.SEQ - 1)
         self._decryptNoncePrefix:bytes = bytes(
             (0x00 if amIFirstNodeToHello else 0x01,)
-        ) + b"\x00" * (CHACHA20_POLY1305_NONCE_SIZE - PacketElementSize.SEQ - 1)
+        ) + b"\x00" * (_CHACHA20_POLY1305_NONCE_SIZE - PacketElementSize.SEQ - 1)
 
     @property
     def myHybridKEMPublicKeyBytes(self) -> bytes:
