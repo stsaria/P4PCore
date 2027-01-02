@@ -17,33 +17,46 @@ class P4PRunner(HasLoop):
     """
     The Runner class is the main class of P4P. It manages the network, events, and other core functionalities.
 
-    Basically, you most start you program with P4PRunner.begin() and end it with P4PRunner.end() (for saving resources and preventing errors).
+    Basically, you must start your program with P4PRunner.begin() and end it with P4PRunner.end() (for saving resources and preventing errors).
     """
     def __init__(
         self,
         signer:Signer | None = None,
         loggerHandlers:list[Handler] | None = None,
-        magic:bytes=b"P4P6",
+        magic:bytes=b"P4P7",
         netV4ListeningAddr:tuple[str, int] | None = ("0.0.0.0", 0),
         netV6ListeningAddr:tuple[str, int] | None = ("::", 0),
         netReusePort:bool = False,
         netRcvBufBytes:int = 4 * 1024 * 1024,
+        fragmentNetFragmentsMaxSize:int = 1000,
+        fragmentNetFragmentsTimeoutSeconds:float = 30,
+        fragmentNetMaxFragmentsPerPayload:int = 256,
+        fragmentNetMaxPayloadSize:int = 256 * 1024,
+        fragmentNetMaxPendingPerAddress:int = 16,
+        fragmentNetMaxPendingBytes:int = 8 * 1024 * 1024,
         secureNetHelloingsMaxSize:int = 100,
         secureNetHelloingsTimeoutSeconds:float = 4,
         pingPongNetPingAliveTimeSeconds:float = 5.0,
         pingPongNetPingResponsesStorageMaxSize:int = 1000,
         pingPongNetReuseAliveTimeSeconds:float = 30.0,
-        pingPongNetAliveStorageNodesCount:int = 1000
-    ) -> "P4PRunner":
+        pingPongNetAliveStorageNodesCount:int = 1000,
+    ) -> None:
         """
         Create a new instance of P4PRunner.
+
         :param signer: An optional signer instance. If not provided, a new instance will be created.
         :param loggerHandlers: The logging handlers to assign to loggers created by this runner.
-        :param magic: A byte string representing the packet flag. Default is b"P4P6".
+        :param magic: A byte string representing the packet flag. Default is b"P4P7".
         :param netV4ListeningAddr: The IPv4 address for listening packets at Net.
         :param netV6ListeningAddr: The IPv6 address for listening packets at Net.
         :param netReusePort: Bind listening sockets with SO_REUSEPORT to share explicit non-zero ports.
         :param netRcvBufBytes: Receive-buffer size requested with SO_RCVBUF (> 0).
+        :param fragmentNetFragmentsMaxSize: The maximum number of incomplete payloads kept for reassembly at FragmentNet (> 0).
+        :param fragmentNetFragmentsTimeoutSeconds: The time in seconds after which incomplete payloads are discarded at FragmentNet (> 0).
+        :param fragmentNetMaxFragmentsPerPayload: The maximum number of fragments one payload may consist of at FragmentNet (> 0).
+        :param fragmentNetMaxPayloadSize: The maximum reassembled payload size in bytes at FragmentNet (> 0).
+        :param fragmentNetMaxPendingPerAddress: The maximum number of incomplete payloads kept per source address at FragmentNet (> 0).
+        :param fragmentNetMaxPendingBytes: The maximum total bytes buffered across all incomplete payloads at FragmentNet (> 0).
         :param secureNetHelloingsMaxSize: Maximum size of the ongoing hello handshake cache at SecureNet (> 0).
         :param secureNetHelloingsTimeoutSeconds: Timeout in seconds for the hello handshake cache TTL at SecureNet (> 0).
         :param pingPongNetPingAliveTimeSeconds: The time in seconds to wait for ping responses at PingPongNet (> 0).
@@ -51,7 +64,6 @@ class P4PRunner(HasLoop):
         :param pingPongNetReuseAliveTimeSeconds: The TTL in seconds for reusing alive node results at PingPongNet (> 0).
         :param pingPongNetAliveStorageNodesCount: The maximum number of stored alive nodes at PingPongNet (> 0).
         :raises ValueError: If any of the parameters are invalid (e.g., non-positive values where positive values are required).
-        :return: An instance of P4PRunner.
         """
 
         self._signer:Signer = signer or Signer()
@@ -68,7 +80,16 @@ class P4PRunner(HasLoop):
             reusePort=netReusePort,
             rcvBufBytes=netRcvBufBytes
         )
-        self._fragmentNet:FragmentNet = FragmentNet(self._net, registry=self._net)
+        self._fragmentNet:FragmentNet = FragmentNet(
+            self._net,
+            registry=self._net,
+            fragmentsMaxSize=fragmentNetFragmentsMaxSize,
+            fragmentsTimeoutSeconds=fragmentNetFragmentsTimeoutSeconds,
+            maxFragmentsPerPayload=fragmentNetMaxFragmentsPerPayload,
+            maxPayloadSize=fragmentNetMaxPayloadSize,
+            maxPendingPerAddress=fragmentNetMaxPendingPerAddress,
+            maxPendingBytes=fragmentNetMaxPendingBytes
+        )
         self._baseUserNet:UserNet = UserNet(PacketElementSize.PACKET_FLAG, registry=self._net)
         self._secureNet:SecureNet = SecureNet(
             self._net,

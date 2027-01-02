@@ -56,10 +56,7 @@ class HybridKEM:
         if self._x25519PrivateKey is None:
             raise Exception("HybridKEM instance has already been used.")
         if len(otherPartyPublicKeyBytes) != SecurePacketElementSize.HYBRID_KEM_PUBLIC_KEY:
-            raise ValueError(
-                f"otherPartyPublicKeyBytes must be {SecurePacketElementSize.HYBRID_KEM_PUBLIC_KEY} bytes, "
-                f"got {len(otherPartyPublicKeyBytes)}"
-            )
+            raise ValueError("otherPartyPublicKeyBytes == SecurePacketElementSize.HYBRID_KEM_PUBLIC_KEY")
 
         otherPartyX25519PublicKey = X25519PublicKey.from_public_bytes(
             otherPartyPublicKeyBytes[:_X25519_SIZE]
@@ -67,7 +64,7 @@ class HybridKEM:
         otherPartyMlKem768PublicKey = MLKEM768PublicKey.from_public_bytes(
             otherPartyPublicKeyBytes[_X25519_SIZE:]
         )
-
+                
         sharedSecretFromX25519 = self._x25519PrivateKey.exchange(otherPartyX25519PublicKey)
         sharedSecretFromMlKem768, mlKem768CipherText = otherPartyMlKem768PublicKey.encapsulate()
 
@@ -79,7 +76,9 @@ class HybridKEM:
 
     def decapsulate(self, cipherText:bytes) -> bytes:
         """
-        Recover the shared secret from a ciphertext made for this instance.
+        Recover the shared secret f
+        :param cipherText: The ciphertext received from the other party,
+            as returned by their enrom a ciphertext made for this instance.
 
         :param cipherText: The ciphertext received from the other party,
             as returned by their encapsulate.
